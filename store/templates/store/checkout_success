@@ -1,0 +1,12 @@
+{% extends "store/base.html" %}
+
+{% block title %}Payment Submitted | HarleyNemeth Art{% endblock %}
+
+{% block content %}
+<div class="container py-5 text-center">
+    <h2>Thank you for your order!</h2>
+    <p>Your payment has been submitted. We are confirming your order.</p>
+    <p>You will receive confirmation once your payment has been verified.</p>
+    <a href="{% url 'store' %}" class="btn-primary">Continue Shopping</a>
+</div>
+{% endblock %}

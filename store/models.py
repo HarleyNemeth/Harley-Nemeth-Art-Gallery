@@ -82,15 +82,15 @@ class PastCommission(models.Model):
 
 class Order(models.Model):
     #customer details
-    customer_name = models.CharField(max_length=100)
-    customer_email = models.EmailField()
+    customer_name = models.CharField(max_length=100, blank=True)
+    customer_email = models.EmailField(blank=True)
     customer_phone = models.CharField(max_length=20, blank=True)
     #delivery address
-    shipping_address = models.CharField(max_length=200)
+    shipping_address = models.CharField(max_length=200, blank=True)
     shipping_address_2 = models.CharField(max_length=200, blank=True)
-    shipping_city = models.CharField(max_length=100)
-    shipping_postcode = models.CharField(max_length=20)
-    shipping_country = models.CharField(max_length=100)
+    shipping_city = models.CharField(max_length=100, blank=True)
+    shipping_postcode = models.CharField(max_length=20, blank=True)
+    shipping_country = models.CharField(max_length=100, blank=True)
     #order date
     created_at = models.DateTimeField(auto_now_add=True)
     #financial details

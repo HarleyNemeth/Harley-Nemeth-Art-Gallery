@@ -1,3 +1,4 @@
+from decimal import Decimal
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -146,8 +147,13 @@ CONTACT_EMAIL = os.environ.get('CONTACT_EMAIL')
 # Stripe
 
 STRIPE_PUBLIC_KEY = os.environ.get('STRIPE_PUBLIC_KEY')
-STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY')
+STRIPE_PRIVATE_KEY = os.environ.get('STRIPE_PRIVATE_KEY')
 STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET')
+
+# Shipping
+
+STANDARD_SHIPPING_COST = Decimal('4.99')
+FREE_SHIPPING_THRESHOLD = Decimal('75.00')
 
 CSRF_TRUSTED_ORIGINS = [
     origin.strip()
