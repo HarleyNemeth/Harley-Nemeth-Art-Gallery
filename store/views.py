@@ -1,5 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
-from .models import Artwork, AboutSection, Category, PastCommission, Order, OrderItem
+from .models import Artwork, AboutSection, Category, PastCommission, Order, OrderItem, StripeWebhookEvent
 from django.http import JsonResponse
 from django.db import transaction
 from django.conf import settings
@@ -7,6 +7,8 @@ from decimal import Decimal
 from django.views.decorators.http import require_POST
 from django.urls import reverse
 from django.http import HttpResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.db import IntegrityError
 import stripe
 
 def index(request):
@@ -328,3 +330,125 @@ def checkout_success(request):
 
 def checkout_cancel(request):
     return render(request, "store/checkout_cancel.html")
+
+
+@csrf_exempt
+@require_POST
+def stripe_webhook(request):
+    # Stripe signs webhook requests. Never trust an unsigned request.
+    webhook_secret = settings.STRIPE_WEBHOOK_SECRET
+    if not webhook_secret:
+        return HttpResponse("Webhook is not configured.", status=503)
+
+    signature = request.headers.get("Stripe-Signature")
+
+    try:
+        event = stripe.Webhook.construct_event(
+            request.body,
+            signature,
+            webhook_secret,
+        )
+    except (ValueError, stripe.SignatureVerificationError):
+        return HttpResponse("Invalid webhook.", status=400)
+
+    # We only need to process successful Checkout payments for now.
+    if event["type"] != "checkout.session.completed":
+        return HttpResponse(status=200)
+
+    session = event["data"]["object"]
+
+    # Only accept a completed, paid payment.
+    if session.get("payment_status") != "paid":
+        return HttpResponse(status=200)
+
+    order_id = session.get("metadata", {}).get("order_id")
+    if not order_id:
+        return HttpResponse("Missing order reference.", status=400)
+
+    try:
+        with transaction.atomic():
+
+            # Lock the order while we process payment.
+            order = Order.objects.select_for_update().get(pk=order_id)
+
+            # Verify that this is the Checkout Session belonging to this order.
+            if order.stripe_session_id != session["id"]:
+                return HttpResponse("Session does not match order.", status=400)
+
+            # Verify the amount and currency against our own order record.
+            expected_amount = int(order.total * 100)
+
+            if (
+                session.get("amount_total") != expected_amount
+                or session.get("currency") != "gbp"
+            ):
+                return HttpResponse("Payment amount mismatch.", status=400)
+
+            # A paid order must never be processed again.
+            if order.payment_status == "paid":
+                return HttpResponse(status=200)
+
+            # Retrieve the customer and delivery details collected by Stripe.
+            customer = session.get("customer_details") or {}
+            shipping = session.get("shipping_details") or {}
+            address = shipping.get("address") or {}
+
+            order.customer_name = customer.get("name") or ""
+            order.customer_email = customer.get("email") or ""
+            order.customer_phone = customer.get("phone") or ""
+
+            order.shipping_address = address.get("line1") or ""
+            order.shipping_address_2 = address.get("line2") or ""
+            order.shipping_city = address.get("city") or ""
+            order.shipping_postcode = address.get("postal_code") or ""
+            order.shipping_country = address.get("country") or ""
+
+            payment_intent = session.get("payment_intent")
+            if isinstance(payment_intent, dict):
+                payment_intent = payment_intent.get("id")
+
+            order.stripe_payment_intent_id = payment_intent or ""
+            order.payment_status = "paid"
+
+            # Lock artwork records before changing stock.
+            items = list(order.items.select_related("artwork").all())
+            artwork_ids = sorted(item.artwork_id for item in items)
+
+            locked_artworks = {
+                artwork.pk: artwork
+                for artwork in Artwork.objects.select_for_update()
+                .filter(pk__in=artwork_ids)
+                .order_by("pk")
+            }
+
+            stock_available = all(
+                item.artwork_id in locked_artworks
+                and locked_artworks[item.artwork_id].stock >= item.quantity
+                for item in items
+            )
+
+            if stock_available:
+                for item in items:
+                    artwork = locked_artworks[item.artwork_id]
+                    artwork.stock -= item.quantity
+                    artwork.save(update_fields=["stock"])
+            else:
+                # Payment succeeded, but stock needs manual review.
+                order.fulfillment_status = "on_hold"
+
+            order.save()
+
+            # Record the event. The unique event_id prevents duplicate processing.
+            StripeWebhookEvent.objects.create(
+                event_id=event["id"],
+                event_type=event["type"],
+            )
+
+    except Order.DoesNotExist:
+        return HttpResponse("Order not found.", status=404)
+
+    except IntegrityError:
+        # This Stripe event has already been recorded.
+        return HttpResponse(status=200)
+
+    return HttpResponse(status=200)

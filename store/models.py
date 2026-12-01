@@ -112,6 +112,7 @@ class Order(models.Model):
     #fulfillment status
     FULFILLMENT_STATUS_CHOICES = [
         ('processing', 'Processing'),
+        ('on_hold', 'On hold'), #concurrent payment control
         ('shipped', 'Shipped'),
         ('delivered', 'Delivered'),
         ('cancelled', 'Cancelled'),
@@ -139,3 +140,11 @@ class OrderItem(models.Model):
 
     def __str__(self):
         return f"{self.quantity} x {self.artwork_title} in Order #{self.order.pk}"
+
+class StripeWebhookEvent(models.Model):
+    event_id = models.CharField(max_length=255, unique=True)
+    event_type = models.CharField(max_length=100)
+    processed_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.event_type}: {self.event_id}"

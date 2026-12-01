@@ -81,6 +81,12 @@ DATABASES = {
         conn_max_age=0 #do not keep connections open for long
     )
 }
+# Use an isolated local SQLite database when running automated tests.
+if 'test' in os.sys.argv:
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'test_db.sqlite3',
+    }
 
 
 # Password validation
