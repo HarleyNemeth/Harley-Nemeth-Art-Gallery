@@ -7,11 +7,21 @@
 <div class="container py-5" style="max-width: 800px;">
     <h2 class="text-center mb-5">Cart</h2>
 
+    {% if messages %}
+        <div class="cart-feedback" role="status" aria-live="polite">
+            {% for message in messages %}
+                <p>{{ message }}</p>
+            {% endfor %}
+        </div>
+    {% endif %}
+
     {% if items %}
         <div class="cart-items">
             {% for item in items %}
                 <div class="cart-item">
-                    <img src="{{ item.artwork.image_url }}" alt="{{ item.artwork.title }}" class="cart-img">
+                    {% if item.artwork.image_url %}
+                        <img src="{{ item.artwork.image_url }}" alt="{{ item.artwork.title }}" class="cart-img">
+                    {% endif %}
                     <div class="cart-item-details">
                         <p class="art-title">{{ item.artwork.title }}</p>
                         <p class="art-meta">
@@ -20,24 +30,61 @@
                             {{ item.artwork.medium }}
                         </p>
                         <p class="price">£{{ item.artwork.price }}</p>
-                        <p class="art-meta">Qty: {{ item.quantity }}</p>
+                        {% if item.is_available %}
+                            <p class="art-meta">{{ item.available_stock }} available</p>
+                            {% if item.quantity_adjusted %}
+                                <p class="cart-stock-notice">Quantity adjusted to the current available stock.</p>
+                            {% endif %}
+                        {% else %}
+                            <p class="cart-stock-notice">Currently unavailable. Remove this artwork or try again later.</p>
+                        {% endif %}
+                        <form method="POST" action="{% url 'update_cart_quantity' item.artwork.id %}" class="cart-quantity-form">
+                            {% csrf_token %}
+                            <span class="art-meta">Quantity</span>
+                            <div class="cart-quantity-stepper" role="group" aria-label="Quantity for {{ item.artwork.title }}">
+                                <button
+                                    type="submit"
+                                    name="action"
+                                    value="decrease"
+                                    class="add-to-cart-btn cart-stepper-button"
+                                    aria-label="Decrease {{ item.artwork.title }} quantity"
+                                >−</button>
+                                <span class="cart-quantity-value" aria-live="polite">{{ item.quantity }}</span>
+                                <button
+                                    type="submit"
+                                    name="action"
+                                    value="increase"
+                                    class="add-to-cart-btn cart-stepper-button"
+                                    aria-label="Increase {{ item.artwork.title }} quantity"
+                                    {% if not item.is_available or item.quantity >= item.available_stock %}disabled title="Maximum available quantity reached"{% endif %}
+                                >+</button>
+                            </div>
+                        </form>
                     </div>
                     <div class="cart-item-actions">
                         <p class="price">£{{ item.subtotal }}</p>
-                        <a href="{% url 'remove_from_cart' item.artwork.id %}" class="remove-btn">Remove</a>
+                        <form method="POST" action="{% url 'remove_from_cart' item.artwork.id %}">
+                            {% csrf_token %}
+                            <button type="submit" class="remove-btn">Remove</button>
+                        </form>
                     </div>
                 </div>
             {% endfor %}
         </div>
 
         <div class="cart-total">
+            <p class="p1">Subtotal — £{{ subtotal }}</p>
+            <p class="p1">UK delivery — {% if shipping_cost == 0 %}Free{% else %}£{{ shipping_cost }}{% endif %}</p>
             <p class="p1">Total — £{{ total }}</p>
+            {% if subtotal < 75 %}
+                <p class="art-meta">Free UK delivery on artwork subtotals of £75 or more.</p>
+            {% endif %}
         </div>
 
         <div class="text-center mt-4">
             <form method="POST" action="{% url 'checkout' %}">
                 {% csrf_token %}
-                <button type="submit" class="btn-primary">
+                <button type="submit" class="btn-primary" {% if not can_checkout %}disabled{% endif %}>
                     Proceed to Checkout
                 </button>
             </form>

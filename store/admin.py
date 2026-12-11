@@ -1,5 +1,14 @@
 from django.contrib import admin
-from .models import ArtworkImage, Category, Artwork, AboutSection, PastCommission, Order, OrderItem
+from .models import (
+    ArtworkImage,
+    Category,
+    Artwork,
+    AboutSection,
+    PastCommission,
+    Order,
+    OrderItem,
+    StockReservation,
+)
 
 admin.site.register(Category)
 admin.site.register(AboutSection)
@@ -13,6 +22,21 @@ class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
     readonly_fields = ("artwork", "artwork_title", "quantity", "unit_price")
+    can_delete = False
+
+
+class StockReservationInline(admin.TabularInline):
+    model = StockReservation
+    extra = 0
+    readonly_fields = (
+        "artwork",
+        "quantity",
+        "status",
+        "created_at",
+        "expires_at",
+        "consumed_at",
+        "released_at",
+    )
     can_delete = False
 
 
@@ -50,6 +74,6 @@ class OrderAdmin(admin.ModelAdmin):
     search_fields = ("customer_name", "customer_email", "shipping_address", "stripe_session_id")
     readonly_fields = ("stripe_session_id", "created_at", "stripe_payment_intent_id")
     ordering = ("-created_at",)
-    inlines = (OrderItemInline,)
+    inlines = (OrderItemInline, StockReservationInline)
 
 

@@ -330,11 +330,25 @@ if (shop && detailsOverlay && detailsPanel && detailsContent) {
     })
 }
 
-document.querySelectorAll('.add-to-cart-btn').forEach(btn => {
+const getCookie = name => {
+    const match = document.cookie
+        .split('; ')
+        .find(row => row.startsWith(`${name}=`))
+    return match ? decodeURIComponent(match.split('=').slice(1).join('=')) : ''
+}
+
+document.querySelectorAll('.shop-page .add-to-cart-btn').forEach(btn => {
     btn.addEventListener('click', () => {
         const artworkId = btn.dataset.artworkId
+        const csrfToken = getCookie('csrftoken')
 
-        fetch(`/cart/add/${artworkId}/`)
+        fetch(`/cart/add/${artworkId}/`, {
+            method: 'POST',
+            headers: {
+                'X-CSRFToken': csrfToken || '',
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        })
             .then(res => res.json())
             .then(data => {
                 if (data.success) {

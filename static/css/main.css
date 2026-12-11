@@ -577,18 +577,68 @@ css.cart-item {
 }
 
 .remove-btn {
+    appearance: none;
     font-family: var(--luxury-font);
     font-size: 0.8rem;
     letter-spacing: 0.1em;
     text-transform: uppercase;
-    color: rgba(0, 0, 0, 0.4);
+    color: var(--shop-accent-text-color);
     text-decoration: none;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.2);
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid rgba(0, 102, 92, 0.35);
+    border-radius: 0;
+    padding: 0.15rem 0;
+    cursor: pointer;
     transition: color 0.2s ease;
 }
 
 .remove-btn:hover {
     color: rgb(var(--accent-color));
+    border-color: rgb(var(--accent-color));
+}
+
+.cart-quantity-form {
+    margin-top: 0.5rem;
+}
+
+.cart-quantity-stepper {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.cart-stepper-button {
+    width: 2.5rem;
+    min-height: 44px;
+    padding: 0;
+}
+
+.cart-stepper-button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.cart-quantity-value {
+    min-width: 1.5rem;
+    text-align: center;
+    font-family: var(--luxury-font);
+    font-size: 1rem;
+}
+
+.cart-stock-notice,
+.cart-feedback {
+    color: var(--shop-accent-text-color);
+    font-family: var(--luxury-font);
+    font-size: 0.95rem;
+}
+
+.cart-feedback {
+    text-align: center;
+}
+
+.cart-feedback p {
+    margin-bottom: 0.35rem;
 }
 
 .cart-total {
@@ -639,7 +689,9 @@ button.btn-primary:focus-visible {
 }
 
 .shop-page .filter-btn:focus-visible,
-.shop-page .add-to-cart-btn:focus-visible {
+.shop-page .add-to-cart-btn:focus-visible,
+.cart-stepper-button:focus-visible,
+.remove-btn:focus-visible {
     outline: 3px solid var(--shop-accent-text-color);
     outline-offset: 3px;
 }
@@ -729,14 +781,16 @@ button.btn-primary:focus-visible {
     font-size: 1.25rem;
 }
 
-.shop-page .add-to-cart-btn {
+.shop-page .add-to-cart-btn,
+.cart-stepper-button {
     min-height: 44px;
     border-radius: var(--shop-border-radius);
     color: #fff;
     background-color: rgb(var(--gray-color));
 }
 
-.shop-page .add-to-cart-btn:hover {
+.shop-page .add-to-cart-btn:hover,
+.cart-stepper-button:hover:not(:disabled) {
     color: #fff;
     background-color: var(--shop-accent-text-color);
 }

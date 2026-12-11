@@ -1,13 +1,28 @@
 from datetime import timedelta
 
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.urls import reverse
 from django.core import mail
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.utils import timezone
+from unittest.mock import patch
+from django.core.management import call_command
+from io import StringIO
+from decimal import Decimal
+import stripe
 
-from .models import Artwork, ArtworkImage, Category, AboutSection, PastCommission
+from .models import (
+    Artwork,
+    ArtworkImage,
+    Category,
+    AboutSection,
+    PastCommission,
+    Order,
+    OrderItem,
+    StockReservation,
+    StripeWebhookEvent,
+)
 
 
 class StorePageTests(TestCase):
@@ -338,7 +353,7 @@ class StorePageTests(TestCase):
         self.artwork.stock = 0
         self.artwork.save()
 
-        response = self.client.get(
+        response = self.client.post(
             reverse("add_to_cart", args=[self.artwork.id])
         )
 
@@ -347,7 +362,7 @@ class StorePageTests(TestCase):
         self.assertNotIn(str(self.artwork.id), self.client.session.get("cart", {}))
 
     def test_add_to_cart_allows_available_artwork(self):
-        response = self.client.get(
+        response = self.client.post(
             reverse("add_to_cart", args=[self.artwork.id])
         )
 
@@ -359,10 +374,683 @@ class StorePageTests(TestCase):
         self.artwork.available = False
         self.artwork.save()
 
-        response = self.client.get(
+        response = self.client.post(
             reverse("add_to_cart", args=[self.artwork.id])
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["success"])
         self.assertNotIn(str(self.artwork.id), self.client.session.get("cart", {}))
+
+    def test_checkout_cancellation_page_preserves_cart_and_reservation(self):
+        session = self.client.session
+        session["cart"] = {str(self.artwork.pk): 1}
+        session.save()
+
+        order = Order.objects.create(
+            subtotal="45.00",
+            shipping_cost="4.99",
+            total="49.99",
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=30),
+        )
+
+        response = self.client.get(reverse("checkout_cancel"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "store/checkout_cancel.html")
+        self.assertContains(response, "no successful payment has been confirmed")
+        self.assertContains(response, reverse("cart"))
+        self.assertEqual(
+            self.client.session["cart"],
+            {str(self.artwork.pk): 1},
+        )
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, StockReservation.ACTIVE)
+
+
+class StockReservationTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(name="Paintings")
+        self.artwork = Artwork.objects.create(
+            title="Reserved painting",
+            price="60.00",
+            category=self.category,
+            available=True,
+            stock=2,
+        )
+        self.session = self.client.session
+        self.session["cart"] = {str(self.artwork.pk): 1}
+        self.session.save()
+
+    @override_settings(
+        STRIPE_PRIVATE_KEY="sk_test_mock",
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+    )
+    @patch("store.views.stripe.checkout.Session.create")
+    def test_checkout_creates_order_and_active_reservation(self, create_session):
+        create_session.return_value = type(
+            "Session",
+            (),
+            {
+                "id": "cs_test_123",
+                "url": "https://checkout.stripe.test/session",
+            },
+        )()
+
+        response = self.client.post(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        reservation = StockReservation.objects.get(order=order)
+        self.assertEqual(reservation.artwork, self.artwork)
+        self.assertEqual(reservation.quantity, 1)
+        self.assertEqual(reservation.status, StockReservation.ACTIVE)
+        self.assertEqual(order.stripe_session_id, "cs_test_123")
+        self.assertEqual(order.subtotal, 60)
+        self.assertEqual(order.shipping_cost, Decimal("4.99"))
+        self.assertEqual(order.total, Decimal("64.99"))
+        create_session.assert_called_once()
+        session_kwargs = create_session.call_args.kwargs
+        self.assertIn("expires_at", session_kwargs)
+
+    @override_settings(STRIPE_PRIVATE_KEY="sk_test_mock")
+    def test_checkout_rejects_insufficient_available_stock(self):
+        self.artwork.stock = 1
+        self.artwork.save(update_fields=["stock"])
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_existing",
+        )
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+
+        response = self.client.post(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Order.objects.count(), 1)
+
+    @override_settings(
+        STRIPE_PRIVATE_KEY="sk_test_mock",
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+    )
+    @patch("store.views.stripe.checkout.Session.create")
+    def test_expired_reservation_is_excluded_before_cleanup(self, create_session):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+        )
+        self.artwork.stock = 1
+        self.artwork.save(update_fields=["stock"])
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        create_session.return_value = type(
+            "Session",
+            (),
+            {
+                "id": "cs_test_124",
+                "url": "https://checkout.stripe.test/session",
+            },
+        )()
+
+        response = self.client.post(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 302)
+        create_session.assert_called_once()
+
+    @override_settings(
+        STRIPE_PRIVATE_KEY="sk_test_mock",
+    )
+    @patch("store.views.stripe.checkout.Session.create")
+    def test_stripe_creation_failure_releases_reservation_and_cancels_order(
+        self,
+        create_session,
+    ):
+        create_session.side_effect = stripe.StripeError("Stripe unavailable")
+
+        response = self.client.post(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 502)
+        order = Order.objects.get()
+        reservation = StockReservation.objects.get(order=order)
+        self.assertEqual(reservation.status, StockReservation.RELEASED)
+        self.assertIsNotNone(reservation.released_at)
+        self.assertEqual(order.payment_status, "cancelled")
+        self.assertEqual(order.fulfillment_status, "cancelled")
+
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+    )
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_success_webhook_deducts_stock_and_consumes_reservation_once(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_test_success",
+        )
+        OrderItem.objects.create(
+            order=order,
+            artwork=self.artwork,
+            artwork_title=self.artwork.title,
+            quantity=1,
+            unit_price=self.artwork.price,
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        session = {
+            "id": "cs_test_success",
+            "metadata": {"order_id": str(order.pk)},
+            "payment_status": "paid",
+            "amount_total": 6499,
+            "currency": "gbp",
+            "customer_details": {"name": "Alex", "email": "alex@example.test"},
+            "shipping_details": {
+                "address": {
+                    "line1": "1 Gallery Road",
+                    "city": "London",
+                    "postal_code": "SW1A 1AA",
+                    "country": "GB",
+                }
+            },
+        }
+        construct_event.return_value = {
+            "id": "evt_success",
+            "type": "checkout.session.completed",
+            "data": {"object": session},
+        }
+
+        first = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+        second = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.artwork.refresh_from_db()
+        self.assertEqual(order.payment_status, "paid")
+        self.assertEqual(order.fulfillment_status, "processing")
+        self.assertEqual(order.customer_name, "Alex")
+        self.assertEqual(reservation.status, StockReservation.CONSUMED)
+        self.assertIsNotNone(reservation.consumed_at)
+        self.assertEqual(self.artwork.stock, 1)
+        self.assertTrue(
+            StripeWebhookEvent.objects.filter(event_id="evt_success").exists()
+        )
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_expiry_event_releases_reservation_and_is_repeatable(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_test_expired",
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        construct_event.return_value = {
+            "id": "evt_expired",
+            "type": "checkout.session.expired",
+            "data": {
+                "object": {
+                    "id": "cs_test_expired",
+                    "metadata": {"order_id": str(order.pk)},
+                }
+            },
+        }
+
+        first = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+        second = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.assertEqual(order.payment_status, "expired")
+        self.assertEqual(order.fulfillment_status, "cancelled")
+        self.assertEqual(reservation.status, StockReservation.RELEASED)
+        self.assertEqual(
+            StockReservation.objects.filter(status=StockReservation.RELEASED).count(),
+            1,
+        )
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_late_expiry_never_releases_paid_order(self, construct_event):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            payment_status="paid",
+            fulfillment_status="processing",
+            stripe_session_id="cs_test_paid",
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            status=StockReservation.CONSUMED,
+            consumed_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        construct_event.return_value = {
+            "id": "evt_late_expired",
+            "type": "checkout.session.expired",
+            "data": {
+                "object": {
+                    "id": "cs_test_paid",
+                    "metadata": {"order_id": str(order.pk)},
+                }
+            },
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.assertEqual(order.payment_status, "paid")
+        self.assertEqual(reservation.status, StockReservation.CONSUMED)
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_invalid_amount_does_not_record_or_update_order(self, construct_event):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_test_mismatch",
+        )
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        construct_event.return_value = {
+            "id": "evt_mismatch",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_test_mismatch",
+                    "metadata": {"order_id": str(order.pk)},
+                    "payment_status": "paid",
+                    "amount_total": 6498,
+                    "currency": "gbp",
+                }
+            },
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertFalse(
+            StripeWebhookEvent.objects.filter(event_id="evt_mismatch").exists()
+        )
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch(
+        "store.views.stripe.Webhook.construct_event",
+        side_effect=stripe.SignatureVerificationError(
+            "Invalid signature",
+            "test-signature",
+        ),
+    )
+    def test_invalid_webhook_signature_is_rejected(self, construct_event):
+        response = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(StripeWebhookEvent.objects.exists())
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_late_paid_event_after_reservation_release_is_put_on_hold(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_test_late",
+        )
+        OrderItem.objects.create(
+            order=order,
+            artwork=self.artwork,
+            artwork_title=self.artwork.title,
+            quantity=1,
+            unit_price=self.artwork.price,
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            status=StockReservation.RELEASED,
+            released_at=timezone.now(),
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        construct_event.return_value = {
+            "id": "evt_late_success",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_test_late",
+                    "metadata": {"order_id": str(order.pk)},
+                    "payment_status": "paid",
+                    "amount_total": 6499,
+                    "currency": "gbp",
+                }
+            },
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.artwork.refresh_from_db()
+        self.assertEqual(order.payment_status, "paid")
+        self.assertEqual(order.fulfillment_status, "on_hold")
+        self.assertEqual(reservation.status, StockReservation.RELEASED)
+        self.assertEqual(self.artwork.stock, 2)
+
+    def test_cleanup_command_is_repeatable_and_cannot_release_paid_reservation(self):
+        expired_order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+        )
+        expired_reservation = StockReservation.objects.create(
+            order=expired_order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        paid_order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            payment_status="paid",
+        )
+        paid_reservation = StockReservation.objects.create(
+            order=paid_order,
+            artwork=self.artwork,
+            quantity=1,
+            status=StockReservation.CONSUMED,
+            consumed_at=timezone.now(),
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        output = StringIO()
+
+        call_command(
+            "release_expired_stock_reservations",
+            stdout=output,
+        )
+        call_command(
+            "release_expired_stock_reservations",
+            stdout=output,
+        )
+
+        expired_order.refresh_from_db()
+        expired_reservation.refresh_from_db()
+        paid_reservation.refresh_from_db()
+        self.assertEqual(expired_reservation.status, StockReservation.RELEASED)
+        self.assertEqual(expired_order.payment_status, "expired")
+        self.assertEqual(paid_reservation.status, StockReservation.CONSUMED)
+
+
+class CartQuantityStepperTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(name="Paintings")
+        self.artwork = Artwork.objects.create(
+            title="Stepper artwork",
+            price="20.00",
+            category=self.category,
+            available=True,
+            stock=3,
+        )
+        self.client = Client(enforce_csrf_checks=True)
+        self.set_cart(1)
+        response = self.client.get(reverse("cart"))
+        self.csrf_token = response.cookies["csrftoken"].value
+
+    def set_cart(self, quantity):
+        session = self.client.session
+        cart = {}
+        if quantity is not None:
+            cart[str(self.artwork.pk)] = quantity
+        session["cart"] = cart
+        session.save()
+
+    def update_quantity(self, action, follow=True):
+        return self.client.post(
+            reverse("update_cart_quantity", args=[self.artwork.pk]),
+            {"action": action},
+            follow=follow,
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+
+    def test_increase_adds_one_and_recalculates_totals(self):
+        response = self.update_quantity("increase")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            2,
+        )
+        self.assertEqual(response.context["subtotal"], Decimal("40.00"))
+        self.assertEqual(response.context["shipping_cost"], Decimal("4.99"))
+        self.assertEqual(response.context["total"], Decimal("44.99"))
+
+    def test_decrease_subtracts_one(self):
+        self.set_cart(2)
+
+        response = self.update_quantity("decrease")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            1,
+        )
+        self.assertEqual(response.context["subtotal"], Decimal("20.00"))
+
+    def test_decrease_from_one_removes_cart_line(self):
+        response = self.update_quantity("decrease")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(str(self.artwork.pk), self.client.session["cart"])
+        self.assertContains(response, "Your cart is empty.")
+
+    def test_remove_action_removes_the_entire_cart_line(self):
+        response = self.client.post(
+            reverse("remove_from_cart", args=[self.artwork.pk]),
+            follow=True,
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(str(self.artwork.pk), self.client.session["cart"])
+        self.assertContains(response, "Your cart is empty.")
+
+    def test_increase_is_rejected_at_physical_stock_limit(self):
+        self.artwork.stock = 2
+        self.artwork.save(update_fields=["stock"])
+        self.set_cart(2)
+
+        response = self.update_quantity("increase")
+
+        self.assertContains(response, "Only 2 item(s) are currently available.")
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            2,
+        )
+        self.assertContains(response, "Maximum available quantity reached")
+
+    def test_active_reservations_reduce_increase_limit(self):
+        order = Order.objects.create(
+            subtotal="40.00",
+            shipping_cost="4.99",
+            total="44.99",
+        )
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=2,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+
+        response = self.update_quantity("increase")
+
+        self.assertContains(response, "Only 1 item(s) are currently available.")
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            1,
+        )
+        self.assertContains(response, "Maximum available quantity reached")
+
+    def test_expired_reservations_do_not_reduce_available_stock(self):
+        order = Order.objects.create(
+            subtotal="40.00",
+            shipping_cost="4.99",
+            total="44.99",
+        )
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=2,
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        self.set_cart(1)
+
+        response = self.update_quantity("increase")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            2,
+        )
+
+    def test_unavailable_artwork_is_reported_and_cannot_be_increased(self):
+        self.artwork.available = False
+        self.artwork.save(update_fields=["available"])
+
+        response = self.update_quantity("increase")
+
+        self.assertContains(response, "This artwork is currently unavailable.")
+        self.assertContains(response, "Currently unavailable.")
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            1,
+        )
+        self.assertFalse(response.context["can_checkout"])
+
+    def test_stale_session_quantity_is_clamped_to_current_stock(self):
+        self.set_cart(8)
+
+        response = self.client.get(reverse("cart"))
+
+        self.assertEqual(response.context["items"][0]["quantity"], 3)
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            3,
+        )
+        self.assertEqual(response.context["subtotal"], Decimal("60.00"))
+        self.assertContains(response, "Maximum available quantity reached")
+
+    def test_invalid_action_and_get_requests_do_not_update_quantity(self):
+        get_response = self.client.get(
+            reverse("update_cart_quantity", args=[self.artwork.pk])
+        )
+        invalid_post = self.update_quantity("invalid-action")
+
+        self.assertEqual(get_response.status_code, 405)
+        self.assertContains(invalid_post, "Choose a valid quantity action.")
+        self.assertEqual(
+            self.client.session["cart"][str(self.artwork.pk)],
+            1,
+        )
+
+    def test_quantity_update_requires_csrf_token(self):
+        client = Client(enforce_csrf_checks=True)
+        session = client.session
+        session["cart"] = {str(self.artwork.pk): 1}
+        session.save()
+
+        response = client.post(
+            reverse("update_cart_quantity", args=[self.artwork.pk]),
+            {"action": "increase"},
+        )
+
+        self.assertEqual(response.status_code, 403)

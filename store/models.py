@@ -1,5 +1,6 @@
 from django.db import models
 from django.core.validators import MinValueValidator
+from django.db.models import Q
 class Category(models.Model):
     name = models.CharField(max_length=50)
 
@@ -102,6 +103,8 @@ class Order(models.Model):
         ('pending', 'Pending'),
         ('paid', 'Paid'),
         ('failed', 'Failed'),
+        ('expired', 'Expired'),
+        ('cancelled', 'Cancelled'),
         ('refunded', 'Refunded'),
     ]
     payment_status = models.CharField(
@@ -148,3 +151,58 @@ class StripeWebhookEvent(models.Model):
 
     def __str__(self):
         return f"{self.event_type}: {self.event_id}"
+
+
+class StockReservation(models.Model):
+    ACTIVE = "active"
+    CONSUMED = "consumed"
+    RELEASED = "released"
+    STATUS_CHOICES = [
+        (ACTIVE, "Active"),
+        (CONSUMED, "Consumed"),
+        (RELEASED, "Released"),
+    ]
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="stock_reservations",
+    )
+    artwork = models.ForeignKey(
+        Artwork,
+        on_delete=models.PROTECT,
+        related_name="stock_reservations",
+    )
+    quantity = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)],
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default=ACTIVE,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(quantity__gte=1),
+                name="store_stock_reservation_quantity_positive",
+            ),
+            models.UniqueConstraint(
+                fields=["order", "artwork"],
+                name="store_unique_reservation_per_order_artwork",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["status", "expires_at"],
+                name="store_res_status_expiry_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.quantity} reserved for {self.artwork.title}"

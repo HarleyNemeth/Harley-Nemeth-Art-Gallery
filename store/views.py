@@ -1,7 +1,20 @@
 from django.shortcuts import render, get_object_or_404, redirect
-from .models import Artwork, AboutSection, Category, PastCommission, Order, OrderItem, StripeWebhookEvent
+from django.contrib import messages
+from .models import (
+    Artwork,
+    AboutSection,
+    Category,
+    PastCommission,
+    Order,
+    OrderItem,
+    StockReservation,
+    StripeWebhookEvent,
+)
 from django.http import JsonResponse
 from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+from datetime import timedelta
 from django.conf import settings
 from decimal import Decimal
 from django.views.decorators.http import require_POST
@@ -27,29 +40,65 @@ def store(request):
     artworks = Artwork.objects.select_related('category').prefetch_related(
         'additional_images'
     )
+    active_reservations = {
+        row["artwork_id"]: row["quantity"]
+        for row in StockReservation.objects.filter(
+            status=StockReservation.ACTIVE,
+            expires_at__gt=timezone.now(),
+        ).values("artwork_id").annotate(quantity=Sum("quantity"))
+    }
+    available_artworks = []
+    sold_out_artworks = []
+    not_offered_artworks = []
+
+    for artwork in artworks:
+        artwork.available_stock = max(
+            0,
+            artwork.stock - active_reservations.get(artwork.pk, 0),
+        )
+        if not artwork.available:
+            not_offered_artworks.append(artwork)
+        elif artwork.available_stock > 0:
+            available_artworks.append(artwork)
+        else:
+            sold_out_artworks.append(artwork)
+
     artwork_sections = [
         {
             'id': 'available-artworks',
             'heading': 'Available Artwork',
-            'artworks': artworks.filter(
-                available=True,
-                stock__gt=0,
-            ).order_by('display_order', '-created_at', 'pk'),
+            'artworks': sorted(
+                available_artworks,
+                key=lambda artwork: (
+                    artwork.display_order,
+                    -artwork.created_at.timestamp(),
+                    -artwork.pk,
+                ),
+            ),
         },
         {
             'id': 'sold-out-artworks',
             'heading': 'Sold Out',
-            'artworks': artworks.filter(
-                available=True,
-                stock=0,
-            ).order_by('display_order', '-created_at', 'pk'),
+            'artworks': sorted(
+                sold_out_artworks,
+                key=lambda artwork: (
+                    artwork.display_order,
+                    -artwork.created_at.timestamp(),
+                    -artwork.pk,
+                ),
+            ),
         },
         {
             'id': 'not-offered-artworks',
             'heading': 'Not Currently Offered',
-            'artworks': artworks.filter(
-                available=False,
-            ).order_by('display_order', '-created_at', 'pk'),
+            'artworks': sorted(
+                not_offered_artworks,
+                key=lambda artwork: (
+                    artwork.display_order,
+                    -artwork.created_at.timestamp(),
+                    -artwork.pk,
+                ),
+            ),
         },
     ]
     categories = Category.objects.filter(
@@ -116,40 +165,138 @@ def contact(request):
         },
     )
 
+def _parse_cart_quantity(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
 def cart(request):
     cart = request.session.get('cart', {})
+    if not isinstance(cart, dict):
+        cart = {}
+        request.session["cart"] = cart
+        request.session.modified = True
+
+    cleaned_cart = {}
+    active_reservations = {}
+    now = timezone.now()
+
+    reserved_totals = StockReservation.objects.filter(
+        status=StockReservation.ACTIVE,
+        expires_at__gt=now,
+    ).values("artwork_id").annotate(quantity=Sum("quantity"))
+    active_reservations = {
+        row["artwork_id"]: row["quantity"]
+        for row in reserved_totals
+    }
+
     items = []
-    total = 0
+    subtotal = Decimal("0.00")
+    can_checkout = True
+    has_available_items = False
 
     for artwork_id, quantity in cart.items():
         try:
-            artwork = Artwork.objects.get(id=int(artwork_id))
-            subtotal = artwork.price * quantity
-            total += subtotal
-            items.append({
-                'artwork': artwork,
-                'quantity': quantity,
-                'subtotal': subtotal,
-            })
-        except Artwork.DoesNotExist:
-            pass
+            artwork_id = int(artwork_id)
+            artwork = Artwork.objects.get(id=artwork_id)
+        except (Artwork.DoesNotExist, TypeError, ValueError):
+            continue
 
-    return render(request, 'store/cart.html', {'items': items, 'total': total})
+        quantity = _parse_cart_quantity(quantity)
+        if quantity is None or quantity < 1:
+            continue
 
+        available_stock = max(
+            0,
+            artwork.stock - active_reservations.get(artwork_id, 0),
+        )
+        is_available = artwork.available and available_stock > 0
+        quantity_adjusted = False
+        if is_available and quantity > available_stock:
+            quantity = available_stock
+            quantity_adjusted = True
+        elif not is_available:
+            can_checkout = False
+        cleaned_cart[str(artwork_id)] = quantity
+        item_subtotal = artwork.price * quantity if is_available else Decimal("0.00")
+        if is_available:
+            subtotal += item_subtotal
+            has_available_items = True
+        items.append({
+            'artwork': artwork,
+            'quantity': quantity,
+            'subtotal': item_subtotal,
+            'available_stock': available_stock,
+            'is_available': is_available,
+            'quantity_adjusted': quantity_adjusted,
+        })
+
+    if cleaned_cart != cart:
+        request.session["cart"] = cleaned_cart
+        request.session.modified = True
+
+    if subtotal >= settings.FREE_SHIPPING_THRESHOLD:
+        shipping_cost = Decimal("0.00")
+    else:
+        shipping_cost = (
+            settings.STANDARD_SHIPPING_COST if has_available_items else Decimal("0.00")
+        )
+
+    total = subtotal + shipping_cost
+    return render(
+        request,
+        'store/cart.html',
+        {
+            'items': items,
+            'subtotal': subtotal,
+            'shipping_cost': shipping_cost,
+            'total': total,
+            'can_checkout': can_checkout,
+        },
+    )
+
+@require_POST
 def add_to_cart(request, artwork_id):
+    now = timezone.now()
     with transaction.atomic():
-        artwork = get_object_or_404(Artwork, id=artwork_id)
-        if not artwork.available or artwork.stock <= 0:
+        try:
+            artwork = Artwork.objects.select_for_update().get(pk=artwork_id)
+        except Artwork.DoesNotExist:
+            return JsonResponse({
+                'success': False,
+                'message': 'This artwork is no longer available'
+            }, status=404)
+        if not artwork.available:
             return JsonResponse({
                 'success': False,
                 'message': 'This artwork is not available for purchase'
             })
 
+        reserved_quantity = StockReservation.objects.filter(
+            artwork=artwork,
+            status=StockReservation.ACTIVE,
+            expires_at__gt=now,
+        ).aggregate(total=Sum("quantity"))["total"] or 0
+        available_stock = max(0, artwork.stock - reserved_quantity)
+
         cart = request.session.get('cart', {})
         key = str(artwork_id)
         current_qty = cart.get(key, 0)
 
-        if current_qty >= artwork.stock:
+        try:
+            current_qty = int(current_qty)
+        except (TypeError, ValueError):
+            current_qty = 0
+
+        if current_qty >= available_stock:
             return JsonResponse({
                 'success': False,
                 'message': 'No more stock available'
@@ -163,82 +310,154 @@ def add_to_cart(request, artwork_id):
             'success': True,
             'cart_count': sum(cart.values())
         })
+
+@require_POST
 def remove_from_cart(request, artwork_id):
     cart = request.session.get('cart', {})
     key = str(artwork_id)
     if key in cart:
         del cart[key]
     request.session['cart'] = cart
+    request.session.modified = True
     return redirect('cart')
 
 @require_POST
+def update_cart_quantity(request, artwork_id):
+    cart = request.session.get("cart", {})
+    if not isinstance(cart, dict):
+        cart = {}
+    key = str(artwork_id)
+    action = request.POST.get("action")
+
+    if action not in {"increase", "decrease"}:
+        messages.error(request, "Choose a valid quantity action.")
+        return redirect("cart")
+
+    if action == "decrease":
+        current_quantity = _parse_cart_quantity(cart.get(key, 0)) or 0
+        if current_quantity <= 1:
+            cart.pop(key, None)
+        else:
+            cart[key] = current_quantity - 1
+    elif key not in cart:
+        messages.error(request, "This artwork is no longer in your cart.")
+    else:
+        with transaction.atomic():
+            try:
+                artwork = Artwork.objects.select_for_update().get(pk=artwork_id)
+            except Artwork.DoesNotExist:
+                cart.pop(key, None)
+                messages.error(request, "This artwork is no longer available.")
+            else:
+                reserved_quantity = StockReservation.objects.filter(
+                    artwork=artwork,
+                    status=StockReservation.ACTIVE,
+                    expires_at__gt=timezone.now(),
+                ).aggregate(total=Sum("quantity"))["total"] or 0
+                available_stock = max(
+                    0,
+                    artwork.stock - reserved_quantity,
+                )
+                current_quantity = _parse_cart_quantity(cart.get(key, 0)) or 0
+
+                if not artwork.available or available_stock < 1:
+                    messages.error(request, "This artwork is currently unavailable.")
+                elif current_quantity < 0 or current_quantity >= available_stock:
+                    messages.error(
+                        request,
+                        f"Only {available_stock} item(s) are currently available.",
+                    )
+                else:
+                    cart[key] = current_quantity + 1
+
+    request.session["cart"] = cart
+    request.session.modified = True
+    return redirect("cart")
+
+@require_POST
 def checkout(request):
-    # Make sure Stripe is configured.
     if not settings.STRIPE_PRIVATE_KEY:
         return HttpResponse("Payment processing is not configured.", status=503)
 
     stripe.api_key = settings.STRIPE_PRIVATE_KEY
-
     cart = request.session.get("cart", {})
-
     if not cart:
         return redirect("cart")
 
-    # Retrieve the artwork currently in the cart.
     artwork_ids = []
     for artwork_id in cart:
         try:
             artwork_ids.append(int(artwork_id))
         except (TypeError, ValueError):
-            continue
+            return HttpResponse("Invalid cart quantity.", status=400)
+    artwork_ids = sorted(set(artwork_ids))
+    if not artwork_ids:
+        return HttpResponse("Invalid cart quantity.", status=400)
 
-    artworks = Artwork.objects.filter(pk__in=artwork_ids)
-    artwork_lookup = {artwork.pk: artwork for artwork in artworks}
+    reservation_expiry = timezone.now() + timedelta(minutes=30)
 
-    # Validate availability, quantities and stock.
-    order_items = []
-    subtotal = Decimal("0.00")
+    with transaction.atomic():
+        artworks = {
+            artwork.pk: artwork
+            for artwork in Artwork.objects.select_for_update()
+            .filter(pk__in=artwork_ids)
+            .order_by("pk")
+        }
 
-    for artwork_id in artwork_ids:
-        artwork = artwork_lookup.get(artwork_id)
-
-        if artwork is None:
+        if len(artworks) != len(artwork_ids):
             return HttpResponse(
                 "An item in your cart is no longer available. Please review your cart.",
-                status=400
+                status=400,
             )
 
-        try:
-            quantity = int(cart.get(str(artwork_id), 0))
-        except (TypeError, ValueError):
-            return HttpResponse("Invalid cart quantity.", status=400)
+        reserved_totals = {
+            row["artwork_id"]: row["quantity"]
+            for row in StockReservation.objects.filter(
+                artwork_id__in=artwork_ids,
+                status=StockReservation.ACTIVE,
+                expires_at__gt=timezone.now(),
+            ).values("artwork_id").annotate(quantity=Sum("quantity"))
+        }
 
-        # Validate the quantity and stock availability.
-        if quantity < 1 or not artwork.available or quantity > artwork.stock:
-            return HttpResponse(
-                f"{artwork.title} is no longer available in the requested quantity.",
-                status=400
+        order_items = []
+        subtotal = Decimal("0.00")
+        now = timezone.now()
+
+        for artwork_id in artwork_ids:
+            artwork = artworks[artwork_id]
+            try:
+                quantity = int(cart.get(str(artwork_id), 0))
+            except (TypeError, ValueError):
+                return HttpResponse("Invalid cart quantity.", status=400)
+
+            if isinstance(cart.get(str(artwork_id)), bool):
+                return HttpResponse("Invalid cart quantity.", status=400)
+
+            available_stock = max(
+                0,
+                artwork.stock - reserved_totals.get(artwork_id, 0),
             )
+            if quantity < 1 or not artwork.available or quantity > available_stock:
+                return HttpResponse(
+                    f"{artwork.title} is no longer available in the requested quantity.",
+                    status=400,
+                )
 
-        item_subtotal = artwork.price * quantity
-        subtotal += item_subtotal
+            item_subtotal = artwork.price * quantity
+            subtotal += item_subtotal
+            order_items.append({
+                "artwork": artwork,
+                "quantity": quantity,
+                "unit_price": artwork.price,
+            })
 
-        order_items.append({
-            "artwork": artwork,
-            "quantity": quantity,
-            "unit_price": artwork.price,
-        })
+        shipping_cost = (
+            Decimal("0.00")
+            if subtotal >= settings.FREE_SHIPPING_THRESHOLD
+            else settings.STANDARD_SHIPPING_COST
+        )
+        total = subtotal + shipping_cost
 
-    # Calculate delivery using the artwork subtotal.
-    if subtotal >= settings.FREE_SHIPPING_THRESHOLD:
-        shipping_cost = Decimal("0.00")
-    else:
-        shipping_cost = settings.STANDARD_SHIPPING_COST
-
-    total = subtotal + shipping_cost
-
-    # Create a pending order and save snapshots of the purchased items.
-    with transaction.atomic():
         order = Order.objects.create(
             subtotal=subtotal,
             shipping_cost=shipping_cost,
@@ -253,13 +472,17 @@ def checkout(request):
                 quantity=item["quantity"],
                 unit_price=item["unit_price"],
             )
+            StockReservation.objects.create(
+                order=order,
+                artwork=item["artwork"],
+                quantity=item["quantity"],
+                status=StockReservation.ACTIVE,
+                expires_at=reservation_expiry,
+            )
 
-    # Build Stripe's dynamic line items from the database prices.
     line_items = []
-
     for item in order_items:
         artwork = item["artwork"]
-
         line_items.append({
             "price_data": {
                 "currency": "gbp",
@@ -271,7 +494,6 @@ def checkout(request):
             "quantity": item["quantity"],
         })
 
-    # Add delivery as a separate line unless it is free.
     if shipping_cost > 0:
         line_items.append({
             "price_data": {
@@ -292,6 +514,7 @@ def checkout(request):
             metadata={
                 "order_id": str(order.pk),
             },
+            expires_at=int(reservation_expiry.timestamp()),
             shipping_address_collection={
                 "allowed_countries": ["GB"],
             },
@@ -308,12 +531,22 @@ def checkout(request):
 
         order.stripe_session_id = session.id
         order.save(update_fields=["stripe_session_id"])
-
         return redirect(session.url, code=303)
 
     except stripe.StripeError:
-        # Do not leave an unusable pending order behind.
-        order.delete()
+        with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            released_at = timezone.now()
+            StockReservation.objects.filter(
+                order=order,
+                status=StockReservation.ACTIVE,
+            ).update(
+                status=StockReservation.RELEASED,
+                released_at=released_at,
+            )
+            order.payment_status = "cancelled"
+            order.fulfillment_status = "cancelled"
+            order.save(update_fields=["payment_status", "fulfillment_status"])
         return HttpResponse(
             "We couldn't start the payment process. Please try again.",
             status=502,
@@ -325,7 +558,20 @@ def checkout_success(request):
     if not session_id:
         return redirect("cart")
 
-    return render(request, "store/checkout_success.html")
+    order = Order.objects.filter(stripe_session_id=session_id).first()
+    if order is None:
+        return render(
+            request,
+            "store/checkout_success.html",
+            {"order": None, "session_id": session_id},
+            status=404,
+        )
+
+    return render(
+        request,
+        "store/checkout_success.html",
+        {"order": order, "session_id": session_id},
+    )
 
 
 def checkout_cancel(request):
@@ -335,13 +581,11 @@ def checkout_cancel(request):
 @csrf_exempt
 @require_POST
 def stripe_webhook(request):
-    # Stripe signs webhook requests. Never trust an unsigned request.
     webhook_secret = settings.STRIPE_WEBHOOK_SECRET
     if not webhook_secret:
         return HttpResponse("Webhook is not configured.", status=503)
 
     signature = request.headers.get("Stripe-Signature")
-
     try:
         event = stripe.Webhook.construct_event(
             request.body,
@@ -351,104 +595,163 @@ def stripe_webhook(request):
     except (ValueError, stripe.SignatureVerificationError):
         return HttpResponse("Invalid webhook.", status=400)
 
-    # We only need to process successful Checkout payments for now.
-    if event["type"] != "checkout.session.completed":
+    event_id = event.get("id")
+    event_type = event.get("type")
+    if not event_id or not event_type:
+        return HttpResponse("Invalid webhook event.", status=400)
+
+    if StripeWebhookEvent.objects.filter(event_id=event_id).exists():
+        return HttpResponse(status=200)
+
+    if event_type not in {
+        "checkout.session.completed",
+        "checkout.session.async_payment_succeeded",
+        "checkout.session.async_payment_failed",
+        "checkout.session.expired",
+    }:
         return HttpResponse(status=200)
 
     session = event["data"]["object"]
-
-    # Only accept a completed, paid payment.
-    if session.get("payment_status") != "paid":
-        return HttpResponse(status=200)
-
-    order_id = session.get("metadata", {}).get("order_id")
+    metadata = session.get("metadata") or {}
+    order_id = metadata.get("order_id") or session.get("client_reference_id")
     if not order_id:
         return HttpResponse("Missing order reference.", status=400)
 
     try:
+        order_pk = int(order_id)
+    except (TypeError, ValueError):
+        return HttpResponse("Unknown order reference.", status=400)
+
+    try:
         with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order_pk)
 
-            # Lock the order while we process payment.
-            order = Order.objects.select_for_update().get(pk=order_id)
-
-            # Verify that this is the Checkout Session belonging to this order.
-            if order.stripe_session_id != session["id"]:
+            if order.stripe_session_id != session.get("id"):
                 return HttpResponse("Session does not match order.", status=400)
 
-            # Verify the amount and currency against our own order record.
-            expected_amount = int(order.total * 100)
+            if event_type in {
+                "checkout.session.completed",
+                "checkout.session.async_payment_succeeded",
+            }:
+                if (
+                    event_type == "checkout.session.completed"
+                    and session.get("payment_status") != "paid"
+                ):
+                    return HttpResponse(status=200)
+                if (
+                    event_type == "checkout.session.async_payment_succeeded"
+                    and session.get("payment_status") != "paid"
+                ):
+                    return HttpResponse(status=200)
 
-            if (
-                session.get("amount_total") != expected_amount
-                or session.get("currency") != "gbp"
-            ):
-                return HttpResponse("Payment amount mismatch.", status=400)
+                expected_amount = int(order.total * 100)
+                if (
+                    session.get("amount_total") != expected_amount
+                    or session.get("currency") != "gbp"
+                ):
+                    return HttpResponse("Payment amount mismatch.", status=400)
 
-            # A paid order must never be processed again.
-            if order.payment_status == "paid":
-                return HttpResponse(status=200)
+                if order.payment_status == "paid":
+                    StripeWebhookEvent.objects.create(
+                        event_id=event_id,
+                        event_type=event_type,
+                    )
+                    return HttpResponse(status=200)
 
-            # Retrieve the customer and delivery details collected by Stripe.
-            customer = session.get("customer_details") or {}
-            shipping = session.get("shipping_details") or {}
-            address = shipping.get("address") or {}
+                customer = session.get("customer_details") or {}
+                shipping = session.get("shipping_details") or {}
+                address = shipping.get("address") or {}
+                order.customer_name = customer.get("name") or ""
+                order.customer_email = customer.get("email") or ""
+                order.customer_phone = customer.get("phone") or ""
+                order.shipping_address = address.get("line1") or ""
+                order.shipping_address_2 = address.get("line2") or ""
+                order.shipping_city = address.get("city") or ""
+                order.shipping_postcode = address.get("postal_code") or ""
+                order.shipping_country = address.get("country") or ""
 
-            order.customer_name = customer.get("name") or ""
-            order.customer_email = customer.get("email") or ""
-            order.customer_phone = customer.get("phone") or ""
+                payment_intent = session.get("payment_intent")
+                if isinstance(payment_intent, dict):
+                    payment_intent = payment_intent.get("id")
+                order.stripe_payment_intent_id = payment_intent or ""
+                order.payment_status = "paid"
 
-            order.shipping_address = address.get("line1") or ""
-            order.shipping_address_2 = address.get("line2") or ""
-            order.shipping_city = address.get("city") or ""
-            order.shipping_postcode = address.get("postal_code") or ""
-            order.shipping_country = address.get("country") or ""
+                items = list(order.items.select_related("artwork").all())
+                artwork_ids = sorted({item.artwork_id for item in items})
+                locked_artworks = {
+                    artwork.pk: artwork
+                    for artwork in Artwork.objects.select_for_update()
+                    .filter(pk__in=artwork_ids)
+                    .order_by("pk")
+                }
+                locked_reservations = {
+                    reservation.artwork_id: reservation
+                    for reservation in StockReservation.objects.select_for_update()
+                    .filter(order=order)
+                    .order_by("artwork_id")
+                }
 
-            payment_intent = session.get("payment_intent")
-            if isinstance(payment_intent, dict):
-                payment_intent = payment_intent.get("id")
-
-            order.stripe_payment_intent_id = payment_intent or ""
-            order.payment_status = "paid"
-
-            # Lock artwork records before changing stock.
-            items = list(order.items.select_related("artwork").all())
-            artwork_ids = sorted(item.artwork_id for item in items)
-
-            locked_artworks = {
-                artwork.pk: artwork
-                for artwork in Artwork.objects.select_for_update()
-                .filter(pk__in=artwork_ids)
-                .order_by("pk")
-            }
-
-            stock_available = all(
-                item.artwork_id in locked_artworks
-                and locked_artworks[item.artwork_id].stock >= item.quantity
-                for item in items
-            )
-
-            if stock_available:
+                now = timezone.now()
+                stock_available = True
                 for item in items:
-                    artwork = locked_artworks[item.artwork_id]
-                    artwork.stock -= item.quantity
-                    artwork.save(update_fields=["stock"])
+                    reservation = locked_reservations.get(item.artwork_id)
+                    if (
+                        reservation is None
+                        or reservation.status != StockReservation.ACTIVE
+                        or reservation.expires_at <= now
+                        or reservation.quantity != item.quantity
+                        or item.artwork_id not in locked_artworks
+                        or locked_artworks[item.artwork_id].stock < item.quantity
+                    ):
+                        stock_available = False
+                        break
+
+                if stock_available:
+                    for item in items:
+                        artwork = locked_artworks[item.artwork_id]
+                        artwork.stock -= item.quantity
+                        artwork.save(update_fields=["stock"])
+                        reservation = locked_reservations[item.artwork_id]
+                        reservation.status = StockReservation.CONSUMED
+                        reservation.consumed_at = now
+                        reservation.save(update_fields=["status", "consumed_at"])
+                    order.fulfillment_status = "processing"
+                else:
+                    order.fulfillment_status = "on_hold"
+
+                order.save()
+
             else:
-                # Payment succeeded, but stock needs manual review.
-                order.fulfillment_status = "on_hold"
+                if order.payment_status == "paid":
+                    StripeWebhookEvent.objects.create(
+                        event_id=event_id,
+                        event_type=event_type,
+                    )
+                    return HttpResponse(status=200)
 
-            order.save()
+                if event_type == "checkout.session.expired":
+                    order.payment_status = "expired"
+                else:
+                    order.payment_status = "failed"
+                order.fulfillment_status = "cancelled"
+                order.save(update_fields=["payment_status", "fulfillment_status"])
 
-            # Record the event. The unique event_id prevents duplicate processing.
+                released_at = timezone.now()
+                StockReservation.objects.select_for_update().filter(
+                    order=order,
+                    status=StockReservation.ACTIVE,
+                ).update(
+                    status=StockReservation.RELEASED,
+                    released_at=released_at,
+                )
+
             StripeWebhookEvent.objects.create(
-                event_id=event["id"],
-                event_type=event["type"],
+                event_id=event_id,
+                event_type=event_type,
             )
-
     except Order.DoesNotExist:
         return HttpResponse("Order not found.", status=404)
-
     except IntegrityError:
-        # This Stripe event has already been recorded.
         return HttpResponse(status=200)
 
     return HttpResponse(status=200)

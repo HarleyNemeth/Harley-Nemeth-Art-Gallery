@@ -5,8 +5,23 @@
 {% block content %}
 <div class="container py-5 text-center">
     <h2>Thank you for your order!</h2>
-    <p>Your payment has been submitted. We are confirming your order.</p>
-    <p>You will receive confirmation once your payment has been verified.</p>
+    {% if order %}
+        {% if order.payment_status == "paid" %}
+            {% if order.fulfillment_status == "on_hold" %}
+                <p>Your payment was received, but fulfilment needs manual review. The gallery will contact you before dispatch.</p>
+            {% else %}
+                <p>Your payment has been confirmed and your order is being processed.</p>
+            {% endif %}
+        {% elif order.payment_status == "failed" %}
+            <p>Your payment was not completed. No payment confirmation is required for this order.</p>
+        {% elif order.payment_status == "expired" or order.payment_status == "cancelled" %}
+            <p>This checkout has expired or was cancelled. Your reservation has been released.</p>
+        {% else %}
+            <p>Your payment is still being confirmed. Please wait for Stripe confirmation before placing another order.</p>
+        {% endif %}
+    {% else %}
+        <p>We could not find an order matching this checkout session.</p>
+    {% endif %}
     <a href="{% url 'store' %}" class="btn-primary">Continue Shopping</a>
 </div>
 {% endblock %}

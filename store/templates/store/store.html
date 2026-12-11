@@ -43,9 +43,9 @@
                         {% endif %}
                         <p class="price">£{{ artwork.price }}</p>
 
-                        {% if artwork.available and artwork.stock > 0 %}
+                        {% if artwork.available and artwork.available_stock > 0 %}
                             <p class="art-status available-status">Available</p>
-                            <p class="art-meta">{{ artwork.stock }} available</p>
+                            <p class="art-meta">{{ artwork.available_stock }} available</p>
                             <button class="add-to-cart-btn" type="button" data-artwork-id="{{ artwork.id }}">Add to Cart</button>
                         {% elif artwork.available %}
                             <p class="art-status sold-out">Sold Out</p>
@@ -98,7 +98,7 @@
                                         <p><span>Size</span>{{ artwork.size }}</p>
                                     {% endif %}
                                     <p class="art-details-price">£{{ artwork.price }}</p>
-                                    {% if artwork.available and artwork.stock > 0 %}
+                                    {% if artwork.available and artwork.available_stock > 0 %}
                                         <p class="art-status available-status">Available</p>
                                     {% elif artwork.available %}
                                         <p class="art-status sold-out">Sold Out</p>
