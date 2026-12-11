@@ -3,7 +3,6 @@
 A full-stack Django e-commerce application developed to showcase, manage and sell original artwork through a dedicated online platform.
 
 **Live Website:** [harleynemethart.com](https://harleynemethart.com)  
-**GitHub Repository:** [HarleyNemeth/Harley-Nemeth-Art-Gallery](https://github.com/HarleyNemeth/Harley-Nemeth-Art-Gallery)
 
 ---
 
