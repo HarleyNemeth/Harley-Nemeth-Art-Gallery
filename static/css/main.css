@@ -35,12 +35,12 @@ html {
 }
 
 .banner-button:hover {
-    color: #ffffff;
-    background-color: rgb(var(--accent-color));
     transform: translate(-50%, -50%);
 }
 
-.view-art:hover {
+.banner-button:hover,
+.view-art:hover,
+.add-to-cart-btn:hover:not(:disabled) {
     color: #ffffff;
     background-color: rgb(var(--accent-color));
 }
@@ -131,7 +131,8 @@ header {
 }
 
 .banner-button,
-.view-art {
+.view-art,
+.add-to-cart-btn {
   display: inline-block;
   padding: 12px 36px;
   font-family: var(--luxury-font);
@@ -519,24 +520,6 @@ textarea.luxury-input {
     margin-bottom: 0.6rem;
 }
 
-.add-to-cart-btn {
-    font-family: var(--luxury-font);
-    font-size: 0.85rem;
-    letter-spacing: 0.15em;
-    text-transform: uppercase;
-    background-color: rgb(var(--gray-color));
-    color: rgb(var(--accent-color));
-    border: 1px solid rgb(var(--accent-color));
-    padding: 10px 24px;
-    cursor: pointer;
-    transition: background-color 0.2s ease, color 0.2s ease;
-}
-
-.add-to-cart-btn:hover {
-    background-color: rgb(var(--accent-color));
-    color: #ffffff;
-}
-
 .sold-out {
     font-family: var(--luxury-font);
     font-size: 0.9rem;
@@ -690,10 +673,14 @@ button.btn-primary:focus-visible {
 
 .shop-page .filter-btn:focus-visible,
 .shop-page .add-to-cart-btn:focus-visible,
-.cart-stepper-button:focus-visible,
-.remove-btn:focus-visible {
+.cart-action-btn:focus-visible {
     outline: 3px solid var(--shop-accent-text-color);
     outline-offset: 3px;
+}
+
+.remove-btn:focus-visible {
+    outline: 2px solid var(--shop-accent-text-color);
+    outline-offset: 2px;
 }
 
 .shop-page .gallery {
@@ -779,20 +766,6 @@ button.btn-primary:focus-visible {
     margin-bottom: 0.5rem;
     color: var(--shop-accent-text-color);
     font-size: 1.25rem;
-}
-
-.shop-page .add-to-cart-btn,
-.cart-stepper-button {
-    min-height: 44px;
-    border-radius: var(--shop-border-radius);
-    color: #fff;
-    background-color: rgb(var(--gray-color));
-}
-
-.shop-page .add-to-cart-btn:hover,
-.cart-stepper-button:hover:not(:disabled) {
-    color: #fff;
-    background-color: var(--shop-accent-text-color);
 }
 
 .shop-page .art-status {

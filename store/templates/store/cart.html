@@ -46,7 +46,7 @@
                                     type="submit"
                                     name="action"
                                     value="decrease"
-                                    class="add-to-cart-btn cart-stepper-button"
+                                    class="remove-btn cart-stepper-button"
                                     aria-label="Decrease {{ item.artwork.title }} quantity"
                                 >−</button>
                                 <span class="cart-quantity-value" aria-live="polite">{{ item.quantity }}</span>
@@ -54,7 +54,7 @@
                                     type="submit"
                                     name="action"
                                     value="increase"
-                                    class="add-to-cart-btn cart-stepper-button"
+                                    class="remove-btn cart-stepper-button"
                                     aria-label="Increase {{ item.artwork.title }} quantity"
                                     {% if not item.is_available or item.quantity >= item.available_stock %}disabled title="Maximum available quantity reached"{% endif %}
                                 >+</button>
@@ -84,7 +84,7 @@
         <div class="text-center mt-4">
             <form method="POST" action="{% url 'checkout' %}">
                 {% csrf_token %}
-                <button type="submit" class="btn-primary" {% if not can_checkout %}disabled{% endif %}>
+                <button type="submit" class="add-to-cart-btn cart-action-btn" {% if not can_checkout %}disabled{% endif %}>
                     Proceed to Checkout
                 </button>
             </form>
@@ -93,7 +93,7 @@
     {% else %}
         <p class="text-center p2">Your cart is empty.</p>
         <div class="text-center mt-4">
-            <a href="{% url 'store' %}" class="btn-primary">Continue Shopping</a>
+            <a href="{% url 'store' %}" class="add-to-cart-btn cart-action-btn">Continue Shopping</a>
         </div>
     {% endif %}
 </div>
