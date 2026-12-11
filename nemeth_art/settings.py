@@ -88,6 +88,17 @@ if 'test' in os.sys.argv:
         'NAME': BASE_DIR / 'test_db.sqlite3',
     }
 
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'nemeth-art-gallery-default',
+    },
+    'contact_rate_limit': {
+        'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+        'LOCATION': 'contact_rate_limit_cache',
+    },
+}
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -150,6 +161,11 @@ EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD')
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 CONTACT_EMAIL = os.environ.get('CONTACT_EMAIL')
 
+CONTACT_FORM_MIN_SUBMISSION_SECONDS = 3
+CONTACT_FORM_TOKEN_MAX_AGE_SECONDS = 60 * 60
+CONTACT_FORM_RATE_LIMIT = 5
+CONTACT_FORM_RATE_WINDOW_SECONDS = 60 * 60
+
 # Stripe
 
 STRIPE_PUBLIC_KEY = os.environ.get('STRIPE_PUBLIC_KEY')
@@ -189,6 +205,11 @@ LOGGING = {
         "django.request": {
             "handlers": ["console"],
             "level": "ERROR",
+            "propagate": False,
+        },
+        "store.contact": {
+            "handlers": ["console"],
+            "level": "WARNING",
             "propagate": False,
         },
     },

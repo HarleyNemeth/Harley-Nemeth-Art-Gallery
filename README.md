@@ -230,6 +230,10 @@ Never commit credentials or secret keys to GitHub.
 
 Set `CONTACT_EMAIL` to the address that should receive contact form submissions. Email delivery also requires valid `EMAIL_HOST_USER` and `EMAIL_HOST_PASSWORD` SMTP credentials.
 
+The contact form includes a hidden honeypot, a signed one-hour form token with a three-second minimum completion time, and a database-backed limit of five submissions per IP address per fixed one-hour window. The cache table is created by `python manage.py migrate`; no additional service or environment variables are required. The rate-limit key is an HMAC of `REMOTE_ADDR`, not the raw address. If the site is behind a reverse proxy, configure that proxy so Django receives the real client address in `REMOTE_ADDR`; do not trust arbitrary forwarded-IP headers. Requests arriving at an exact window boundary can fall into adjacent windows.
+
+Cloudflare Turnstile is not enabled. Consider it only if these low-friction controls are insufficient. Enabling it requires a Cloudflare site key and secret key, an allowed hostname, a widget in the form, and server-side token verification. Review the resulting third-party and privacy implications before enabling it.
+
 ### 5. Apply database migrations
 
 ```bash

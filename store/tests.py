@@ -1,8 +1,11 @@
 from datetime import timedelta
+import smtplib
 
 from django.test import Client, TestCase
 from django.urls import reverse
 from django.core import mail
+from django.core import signing
+from django.core.cache import caches
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.utils import timezone
@@ -23,6 +26,225 @@ from .models import (
     StockReservation,
     StripeWebhookEvent,
 )
+
+CONTACT_FORM_TOKEN_SALT = "store.contact.form"
+
+
+def contact_form_post_data(client, **overrides):
+    response = client.get(reverse("contact"))
+    token_payload = signing.loads(
+        response.context["contact_form_token"],
+        salt=CONTACT_FORM_TOKEN_SALT,
+    )
+    token_payload["issued_at"] = timezone.now().timestamp() - 10
+    data = {
+        "name": "Alex",
+        "email": "alex@example.test",
+        "inquiry_type": "general",
+        "project_size": "",
+        "budget": "",
+        "timeframe": "",
+        "message": "I have a question about your artwork.",
+        "contact_form_token": signing.dumps(
+            token_payload,
+            salt=CONTACT_FORM_TOKEN_SALT,
+        ),
+    }
+    data.update(overrides)
+    return data
+
+
+@override_settings(
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    DEFAULT_FROM_EMAIL="website@example.test",
+    CONTACT_EMAIL="contact@example.test",
+)
+class ContactFormSpamProtectionTests(TestCase):
+    def setUp(self):
+        caches["contact_rate_limit"].clear()
+
+    def post_valid_enquiry(self, **overrides):
+        return self.client.post(
+            reverse("contact"),
+            contact_form_post_data(self.client, **overrides),
+        )
+
+    def test_form_renders_signed_token_honeypot_and_csrf_token(self):
+        response = self.client.get(reverse("contact"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["contact_form_token"])
+        self.assertContains(response, 'name="company_website"')
+        self.assertContains(response, 'class="contact-honeypot"')
+        self.assertContains(response, 'name="csrfmiddlewaretoken"')
+
+    def test_valid_enquiry_is_emailed_to_the_configured_recipient(self):
+        response = self.post_valid_enquiry()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["sent"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["contact@example.test"])
+        self.assertIn("Other / general enquiry from Alex", mail.outbox[0].subject)
+        self.assertIn("From: Alex (alex@example.test)", mail.outbox[0].body)
+
+    def test_honeypot_submission_is_rejected_and_logged_without_form_data(self):
+        with self.assertLogs("store.contact", level="WARNING") as captured:
+            response = self.post_valid_enquiry(
+                company_website="https://spam.example",
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.context["sent"])
+        self.assertEqual(mail.outbox, [])
+        self.assertIn("reason=honeypot", "\n".join(captured.output))
+        self.assertNotIn("alex@example.test", "\n".join(captured.output))
+
+    def test_submission_before_minimum_form_age_is_rejected(self):
+        form_response = self.client.get(reverse("contact"))
+        data = {
+            "name": "Alex",
+            "email": "alex@example.test",
+            "inquiry_type": "general",
+            "message": "I have a question about your artwork.",
+            "contact_form_token": form_response.context["contact_form_token"],
+        }
+
+        with override_settings(CONTACT_FORM_MIN_SUBMISSION_SECONDS=60):
+            response = self.client.post(reverse("contact"), data)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(response.context["form"].non_field_errors())
+        self.assertEqual(mail.outbox, [])
+
+    def test_malformed_form_token_is_rejected(self):
+        with self.assertLogs("store.contact", level="WARNING") as captured:
+            response = self.post_valid_enquiry(
+                contact_form_token="tampered-token",
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("invalid_or_expired_form_token", "\n".join(captured.output))
+        self.assertEqual(mail.outbox, [])
+
+    @override_settings(
+        CONTACT_FORM_MIN_SUBMISSION_SECONDS=0,
+        CONTACT_FORM_RATE_LIMIT=2,
+        CONTACT_FORM_RATE_WINDOW_SECONDS=3600,
+    )
+    def test_repeated_submissions_are_rate_limited(self):
+        first = self.post_valid_enquiry()
+        second = self.post_valid_enquiry()
+        with self.assertLogs("store.contact", level="WARNING"):
+            third = self.post_valid_enquiry()
+
+        self.assertTrue(first.context["sent"])
+        self.assertTrue(second.context["sent"])
+        self.assertEqual(third.status_code, 429)
+        self.assertFalse(third.context["sent"])
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_invalid_email_is_rejected(self):
+        response = self.post_valid_enquiry(email="not-an-email")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context["sent"])
+        self.assertIn("email", response.context["form"].errors)
+        self.assertEqual(mail.outbox, [])
+
+    def test_missing_required_fields_are_rejected(self):
+        data = contact_form_post_data(self.client)
+        del data["name"]
+        del data["email"]
+        del data["message"]
+        response = self.client.post(reverse("contact"), data)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context["sent"])
+        self.assertTrue({"name", "email", "message"} <= set(response.context["form"].errors))
+        self.assertEqual(mail.outbox, [])
+
+    def test_excessively_long_inputs_are_rejected(self):
+        response = self.post_valid_enquiry(
+            name="A" * 101,
+            project_size="A" * 121,
+            message="A" * 5001,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context["sent"])
+        self.assertTrue(
+            {"name", "project_size", "message"}
+            <= set(response.context["form"].errors)
+        )
+        self.assertEqual(mail.outbox, [])
+
+    def test_urls_and_html_like_message_content_are_kept_as_plain_text(self):
+        message = '<script>alert("x")</script> See https://example.test/portfolio'
+        response = self.post_valid_enquiry(message=message)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["sent"])
+        self.assertIn(message, mail.outbox[0].body)
+        self.assertEqual(mail.outbox[0].content_subtype, "plain")
+        self.assertNotContains(response, "<script>")
+
+    def test_html_like_content_is_escaped_when_a_bound_form_is_rendered(self):
+        response = self.post_valid_enquiry(
+            email="invalid",
+            message="<img src=x onerror=alert(1)>",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "&lt;img")
+        self.assertNotContains(response, "<img src=x")
+        self.assertEqual(mail.outbox, [])
+
+    def test_name_control_characters_cannot_inject_email_headers(self):
+        response = self.post_valid_enquiry(
+            name="Alex\r\nBcc: victim@example.test",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("name", response.context["form"].errors)
+        self.assertEqual(mail.outbox, [])
+
+    def test_email_delivery_failure_is_reported_without_logging_customer_data(self):
+        with patch(
+            "store.views.send_mail",
+            side_effect=smtplib.SMTPException("delivery failed"),
+        ), self.assertLogs("store.contact", level="ERROR") as captured:
+            response = self.post_valid_enquiry()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.context["sent"])
+        self.assertIn("could not be sent", response.content.decode())
+        self.assertNotIn("Alex", "\n".join(captured.output))
+        self.assertNotIn("alex@example.test", "\n".join(captured.output))
+
+    @override_settings(CONTACT_EMAIL="")
+    def test_missing_email_configuration_does_not_report_success(self):
+        response = self.post_valid_enquiry()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.context["sent"])
+        self.assertEqual(mail.outbox, [])
+
+    def test_csrf_protection_is_required_for_enquiry_posts(self):
+        client = Client(enforce_csrf_checks=True)
+        form_response = client.get(reverse("contact"))
+        data = {
+            "name": "Alex",
+            "email": "alex@example.test",
+            "inquiry_type": "general",
+            "message": "I have a question about your artwork.",
+            "contact_form_token": form_response.context["contact_form_token"],
+        }
+
+        response = client.post(reverse("contact"), data)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(mail.outbox, [])
 
 
 class StorePageTests(TestCase):
@@ -133,17 +355,17 @@ class StorePageTests(TestCase):
         CONTACT_EMAIL="contact@example.test",
     )
     def test_contact_form_sends_general_and_commission_details(self):
+        data = contact_form_post_data(
+            self.client,
+            inquiry_type="commission",
+            project_size="A4",
+            budget="To be discussed",
+            timeframe="Spring",
+            message="I would like to discuss a portrait.",
+        )
         response = self.client.post(
             reverse("contact"),
-            {
-                "name": "Alex",
-                "email": "alex@example.test",
-                "inquiry_type": "commission",
-                "project_size": "A4",
-                "budget": "To be discussed",
-                "timeframe": "Spring",
-                "message": "I would like to discuss a portrait.",
-            },
+            data,
         )
 
         self.assertEqual(response.status_code, 200)

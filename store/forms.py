@@ -1,4 +1,5 @@
 from django import forms
+import unicodedata
 
 class ContactForm(forms.Form):
     INQUIRY_CHOICES = (
@@ -16,6 +17,7 @@ class ContactForm(forms.Form):
         })
     )
     email = forms.EmailField(
+        max_length=254,
         widget=forms.EmailInput(attrs={
             "class": "luxury-input",
             "autocomplete": "email",
@@ -46,9 +48,18 @@ class ContactForm(forms.Form):
         widget=forms.TextInput(attrs={"class": "luxury-input"}),
     )
     message = forms.CharField(
+        max_length=5000,
         label="Message",
         widget=forms.Textarea(attrs={"class": "luxury-input", "rows": 6})
     )
+
+    def clean_name(self):
+        name = self.cleaned_data["name"]
+        if any(unicodedata.category(character) == "Cc" for character in name):
+            raise forms.ValidationError(
+                "Please enter a name without control characters."
+            )
+        return name
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

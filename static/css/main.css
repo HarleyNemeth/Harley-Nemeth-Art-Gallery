@@ -1156,6 +1156,17 @@ button.btn-primary:focus-visible {
     outline-offset: 2px;
 }
 
+.contact-honeypot {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
 .field-error {
     margin: 0.3rem 0 0;
     color: #9c2f2f;

@@ -1,3 +1,12 @@
+import hashlib
+import hmac
+import logging
+import secrets
+import smtplib
+
+from django.core import signing
+from django.core.cache import caches
+from django.core.mail import BadHeaderError, send_mail
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib import messages
 from .models import (
@@ -23,6 +32,10 @@ from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.db import IntegrityError
 import stripe
+from .forms import ContactForm
+
+
+contact_logger = logging.getLogger("store.contact")
 
 def index(request):
     featured = Artwork.objects.filter(featured=True).first()
@@ -114,56 +127,179 @@ def store(request):
         },
     )
 
-from django.core.mail import send_mail
-from .forms import ContactForm
+CONTACT_FORM_TOKEN_SALT = "store.contact.form"
 
-def contact(request):
-    sent = False
 
-    if request.method == 'POST':
-        form = ContactForm(request.POST)
-        if form.is_valid():
-            data = form.cleaned_data
-            inquiry_label = dict(ContactForm.INQUIRY_CHOICES)[data["inquiry_type"]]
-            message_parts = [
-                f"Enquiry type: {inquiry_label}",
-                f"From: {data['name']} ({data['email']})",
-            ]
-            for label, field in (
-                ("Preferred size or format", "project_size"),
-                ("Approximate budget", "budget"),
-                ("Ideal timeframe", "timeframe"),
-            ):
-                if data[field]:
-                    message_parts.append(f"{label}: {data[field]}")
-            message_parts.extend(("", data["message"]))
+def _new_contact_form_token():
+    return signing.dumps(
+        {"issued_at": timezone.now().timestamp()},
+        salt=CONTACT_FORM_TOKEN_SALT,
+    )
 
-            send_mail(
-                subject=f"{inquiry_label} from {data['name']}",
-                message="\n".join(message_parts),
-                from_email=None,
-                recipient_list=[settings.CONTACT_EMAIL],
-            )
-            sent = True
-            form = ContactForm()
-    else:
-        initial = {}
-        inquiry_type = request.GET.get("enquiry_type")
-        allowed_types = {choice[0] for choice in ContactForm.INQUIRY_CHOICES}
-        if inquiry_type in allowed_types:
-            initial["inquiry_type"] = inquiry_type
 
-        form = ContactForm(initial=initial)
+def _contact_token_rejection_reason(token):
+    if not isinstance(token, str) or not token:
+        return "missing_form_token"
 
+    try:
+        payload = signing.loads(
+            token,
+            salt=CONTACT_FORM_TOKEN_SALT,
+            max_age=settings.CONTACT_FORM_TOKEN_MAX_AGE_SECONDS,
+        )
+    except signing.BadSignature:
+        return "invalid_or_expired_form_token"
+
+    if not isinstance(payload, dict):
+        return "invalid_form_token_payload"
+
+    issued_at = payload.get("issued_at")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)):
+        return "invalid_form_token_payload"
+
+    age = timezone.now().timestamp() - issued_at
+    if age < settings.CONTACT_FORM_MIN_SUBMISSION_SECONDS:
+        return "submitted_too_fast"
+
+    return None
+
+
+def _contact_rate_limited(request):
+    window_seconds = settings.CONTACT_FORM_RATE_WINDOW_SECONDS
+    window_id = int(timezone.now().timestamp() // window_seconds)
+    remote_address = request.META.get("REMOTE_ADDR") or "unknown"
+    fingerprint = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        remote_address.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    key = f"contact-form:{fingerprint}:{window_id}"
+    rate_cache = caches["contact_rate_limit"]
+    lock_key = f"{key}:lock"
+    lock_token = secrets.token_hex(16)
+    if not rate_cache.add(lock_key, lock_token, timeout=5):
+        return True
+
+    # DatabaseCache increments are read-modify-write, so serialize each IP's counter.
+    try:
+        attempts = rate_cache.get(key, 0) + 1
+        rate_cache.set(key, attempts, timeout=window_seconds + 1)
+    finally:
+        if rate_cache.get(lock_key) == lock_token:
+            rate_cache.delete(lock_key)
+
+    return attempts > settings.CONTACT_FORM_RATE_LIMIT
+
+
+def _render_contact(request, form, sent=False, status=200):
     return render(
         request,
         "store/contact.html",
         {
             "form": form,
             "sent": sent,
+            "contact_form_token": None if sent else _new_contact_form_token(),
             "past_commissions": PastCommission.objects.filter(is_visible=True),
         },
+        status=status,
     )
+
+
+def _reject_contact_submission(request, form, reason, status=400):
+    contact_logger.warning("contact_submission_rejected reason=%s", reason)
+    form.add_error(
+        None,
+        "We couldn't process this enquiry. Please reload the form and try again.",
+    )
+    return _render_contact(request, form, status=status)
+
+
+def contact(request):
+    if request.method != "POST":
+        initial = {}
+        inquiry_type = request.GET.get("enquiry_type")
+        allowed_types = {choice[0] for choice in ContactForm.INQUIRY_CHOICES}
+        if inquiry_type in allowed_types:
+            initial["inquiry_type"] = inquiry_type
+        return _render_contact(request, ContactForm(initial=initial))
+
+    form = ContactForm(request.POST)
+
+    if _contact_rate_limited(request):
+        contact_logger.warning("contact_submission_rejected reason=rate_limited")
+        form.add_error(
+            None,
+            "Too many enquiries have been sent recently. Please wait and try again.",
+        )
+        return _render_contact(request, form, status=429)
+
+    if request.POST.get("company_website", "").strip():
+        return _reject_contact_submission(request, form, "honeypot")
+
+    token_error = _contact_token_rejection_reason(
+        request.POST.get("contact_form_token", "")
+    )
+    if token_error:
+        return _reject_contact_submission(request, form, token_error)
+
+    if not form.is_valid():
+        contact_logger.warning("contact_submission_rejected reason=invalid_form")
+        return _render_contact(request, form)
+
+    data = form.cleaned_data
+    inquiry_label = dict(ContactForm.INQUIRY_CHOICES)[data["inquiry_type"]]
+    message_parts = [
+        f"Enquiry type: {inquiry_label}",
+        f"From: {data['name']} ({data['email']})",
+    ]
+    for label, field in (
+        ("Preferred size or format", "project_size"),
+        ("Approximate budget", "budget"),
+        ("Ideal timeframe", "timeframe"),
+    ):
+        if data[field]:
+            message_parts.append(f"{label}: {data[field]}")
+    message_parts.extend(("", data["message"]))
+
+    if not settings.CONTACT_EMAIL or not settings.DEFAULT_FROM_EMAIL:
+        contact_logger.error(
+            "contact_email_delivery_failed reason=missing_mail_configuration"
+        )
+        form.add_error(
+            None,
+            "Your enquiry could not be sent right now. Please try again later.",
+        )
+        return _render_contact(request, form, status=503)
+
+    try:
+        sent_count = send_mail(
+            subject=f"{inquiry_label} from {data['name']}",
+            message="\n".join(message_parts),
+            from_email=None,
+            recipient_list=[settings.CONTACT_EMAIL],
+        )
+    except (BadHeaderError, OSError, smtplib.SMTPException) as error:
+        contact_logger.error(
+            "contact_email_delivery_failed exception_type=%s",
+            type(error).__name__,
+        )
+        form.add_error(
+            None,
+            "Your enquiry could not be sent right now. Please try again later.",
+        )
+        return _render_contact(request, form, status=503)
+
+    if sent_count != 1:
+        contact_logger.error(
+            "contact_email_delivery_failed reason=no_message_accepted"
+        )
+        form.add_error(
+            None,
+            "Your enquiry could not be sent right now. Please try again later.",
+        )
+        return _render_contact(request, form, status=503)
+
+    return _render_contact(request, ContactForm(), sent=True)
 
 def _parse_cart_quantity(value):
     if isinstance(value, bool):
