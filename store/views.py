@@ -939,9 +939,17 @@ def stripe_webhook(request):
                     return HttpResponse(status=200)
 
                 customer = session.get("customer_details") or {}
-                shipping = session.get("shipping_details") or {}
+                shipping = (
+                    (session.get("collected_information") or {}).get(
+                        "shipping_details"
+                    )
+                    or session.get("shipping_details")
+                    or {}
+                )
                 address = shipping.get("address") or {}
-                order.customer_name = customer.get("name") or ""
+                order.customer_name = (
+                    customer.get("name") or shipping.get("name") or ""
+                )
                 order.customer_email = customer.get("email") or ""
                 order.customer_phone = customer.get("phone") or ""
                 order.shipping_address = address.get("line1") or ""

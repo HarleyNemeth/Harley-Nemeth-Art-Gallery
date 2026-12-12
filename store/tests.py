@@ -7,6 +7,7 @@ from django.core import mail
 from django.core import signing
 from django.core.cache import caches
 from django.contrib.auth import get_user_model
+from django.contrib import admin
 from django.test import override_settings
 from django.utils import timezone
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from io import StringIO
 from decimal import Decimal
 import stripe
 
+from .admin import OrderAdmin, StripeWebhookEventAdmin
 from .models import (
     Artwork,
     ArtworkImage,
@@ -972,6 +974,92 @@ class StockReservationTests(TestCase):
         CONTACT_EMAIL="orders@example.test",
     )
     @patch("store.views.stripe.Webhook.construct_event")
+    def test_collected_information_shipping_is_saved_and_included_in_emails(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_modern_shipping",
+        )
+        OrderItem.objects.create(
+            order=order,
+            artwork=self.artwork,
+            artwork_title=self.artwork.title,
+            quantity=1,
+            unit_price=self.artwork.price,
+        )
+        StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        construct_event.return_value = stripe.Event.construct_from(
+            {
+                "id": "evt_modern_shipping",
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_modern_shipping",
+                        "metadata": {"order_id": str(order.pk)},
+                        "payment_status": "paid",
+                        "amount_total": 6499,
+                        "currency": "gbp",
+                        "customer_details": {
+                            "name": "",
+                            "email": "recipient@example.test",
+                        },
+                        "collected_information": {
+                            "shipping_details": {
+                                "name": "Shipping Recipient",
+                                "address": {
+                                    "line1": "42 New Stripe Road",
+                                    "line2": "Suite 5",
+                                    "city": "London",
+                                    "postal_code": "SW1A 2AA",
+                                    "country": "GB",
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+            "sk_test",
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.customer_name, "Shipping Recipient")
+        self.assertEqual(order.shipping_address, "42 New Stripe Road")
+        self.assertEqual(order.shipping_address_2, "Suite 5")
+        self.assertEqual(order.shipping_city, "London")
+        self.assertEqual(order.shipping_postcode, "SW1A 2AA")
+        self.assertEqual(order.shipping_country, "GB")
+        self.assertEqual(len(mail.outbox), 2)
+        for email in mail.outbox:
+            self.assertIn("42 New Stripe Road", email.body)
+            self.assertIn("Suite 5", email.body)
+            self.assertIn("London", email.body)
+            self.assertIn("SW1A 2AA", email.body)
+            self.assertIn("GB", email.body)
+
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+        DEFAULT_FROM_EMAIL="gallery@example.test",
+        CONTACT_EMAIL="orders@example.test",
+    )
+    @patch("store.views.stripe.Webhook.construct_event")
     def test_expiry_event_releases_reservation_and_is_repeatable(
         self,
         construct_event,
@@ -1364,6 +1452,52 @@ class StockReservationTests(TestCase):
         self.assertEqual(expired_reservation.status, StockReservation.RELEASED)
         self.assertEqual(expired_order.payment_status, "expired")
         self.assertEqual(paid_reservation.status, StockReservation.CONSUMED)
+
+
+class OrderFulfilmentAdminTests(TestCase):
+    def test_bulk_actions_update_fulfilment_and_preserve_existing_ship_date(self):
+        order_to_ship = Order.objects.create(
+            subtotal="10.00",
+            shipping_cost="0.00",
+            total="10.00",
+        )
+        original_shipped_at = timezone.now() - timedelta(days=1)
+        previously_shipped_order = Order.objects.create(
+            subtotal="20.00",
+            shipping_cost="0.00",
+            total="20.00",
+            shipped_at=original_shipped_at,
+        )
+        order_admin = OrderAdmin(Order, admin.site)
+        selected_orders = Order.objects.filter(
+            pk__in=[order_to_ship.pk, previously_shipped_order.pk]
+        )
+
+        order_admin.mark_as_shipped(None, selected_orders)
+
+        order_to_ship.refresh_from_db()
+        previously_shipped_order.refresh_from_db()
+        self.assertEqual(order_to_ship.fulfillment_status, "shipped")
+        self.assertIsNotNone(order_to_ship.shipped_at)
+        self.assertEqual(previously_shipped_order.fulfillment_status, "shipped")
+        self.assertEqual(previously_shipped_order.shipped_at, original_shipped_at)
+
+        order_admin.mark_as_delivered(None, selected_orders)
+
+        order_to_ship.refresh_from_db()
+        previously_shipped_order.refresh_from_db()
+        self.assertEqual(order_to_ship.fulfillment_status, "delivered")
+        self.assertEqual(previously_shipped_order.fulfillment_status, "delivered")
+
+    def test_stripe_webhook_event_admin_is_read_only(self):
+        event_admin = StripeWebhookEventAdmin(
+            StripeWebhookEvent,
+            admin.site,
+        )
+
+        self.assertFalse(event_admin.has_add_permission(None))
+        self.assertFalse(event_admin.has_change_permission(None))
+        self.assertFalse(event_admin.has_delete_permission(None))
 
 
 class CartQuantityStepperTests(TestCase):

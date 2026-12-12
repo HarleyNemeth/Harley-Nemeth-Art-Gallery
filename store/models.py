@@ -126,6 +126,11 @@ class Order(models.Model):
         default='processing',
     )
 
+    tracking_number = models.CharField(max_length=100, blank=True)
+    tracking_url = models.URLField(blank=True)
+    shipped_at = models.DateTimeField(null=True, blank=True)
+    admin_notes = models.TextField(blank=True)
+
     #stripe references
     stripe_session_id = models.CharField(max_length=255, blank=True)
     stripe_payment_intent_id = models.CharField(max_length=255, blank=True)
