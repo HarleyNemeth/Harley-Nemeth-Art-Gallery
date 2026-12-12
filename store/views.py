@@ -714,6 +714,145 @@ def checkout_cancel(request):
     return render(request, "store/checkout_cancel.html")
 
 
+def send_order_emails(order):
+    logger = logging.getLogger(__name__)
+    address_lines = (
+        order.shipping_address,
+        order.shipping_address_2,
+        order.shipping_city,
+        order.shipping_postcode,
+        order.shipping_country,
+    )
+    delivery_address = "\n".join(
+        line.strip() for line in address_lines if line and line.strip()
+    )
+    items = list(order.items.all())
+    item_lines = [
+        (
+            f"{item.quantity} x {item.artwork_title} — "
+            f"£{item.unit_price:.2f} each — "
+            f"line total £{item.unit_price * item.quantity:.2f}"
+        )
+        for item in items
+    ] or ["No items recorded."]
+    shipping = (
+        "Free"
+        if order.shipping_cost == 0
+        else f"£{order.shipping_cost:.2f}"
+    )
+    contact_line = (
+        f"For enquiries, contact {settings.CONTACT_EMAIL}."
+        if settings.CONTACT_EMAIL
+        else ""
+    )
+
+    if order.customer_email and settings.DEFAULT_FROM_EMAIL:
+        greeting = order.customer_name or "there"
+        if order.fulfillment_status == "processing":
+            status_message = (
+                "Your payment is confirmed, and your order is being prepared "
+                "for dispatch."
+            )
+        elif order.fulfillment_status == "on_hold":
+            status_message = (
+                "Your payment is confirmed. Your order requires a manual stock "
+                "review before dispatch."
+            )
+        else:
+            status_message = (
+                f"Your payment is confirmed. Fulfilment status: "
+                f"{order.fulfillment_status}."
+            )
+
+        customer_body = [
+            f"Hello {greeting},",
+            "",
+            f"Thank you for your order #{order.pk}.",
+            status_message,
+            "",
+            "Items:",
+            *item_lines,
+            "",
+            f"Subtotal: £{order.subtotal:.2f}",
+            f"Shipping: {shipping}",
+            f"Total paid: £{order.total:.2f}",
+            "",
+            "Delivery address:",
+            delivery_address or "Not provided",
+        ]
+        if contact_line:
+            customer_body.extend(("", contact_line))
+
+        try:
+            sent_count = send_mail(
+                subject=f"Order Confirmation — Harley Nemeth Art (Order #{order.pk})",
+                message="\n".join(customer_body),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[order.customer_email],
+            )
+        except (BadHeaderError, OSError, smtplib.SMTPException) as error:
+            logger.error(
+                "order_email_delivery_failed kind=customer exception_type=%s",
+                type(error).__name__,
+            )
+        else:
+            if sent_count != 1:
+                logger.error(
+                    "order_email_delivery_failed kind=customer "
+                    "reason=no_message_accepted"
+                )
+
+    if settings.CONTACT_EMAIL and settings.DEFAULT_FROM_EMAIL:
+        on_hold_prefix = (
+            "[ACTION REQUIRED - ON HOLD] "
+            if order.fulfillment_status == "on_hold"
+            else ""
+        )
+        business_body = [
+            f"Order number: #{order.pk}",
+            f"Payment status: {order.payment_status}",
+            f"Fulfillment status: {order.fulfillment_status}",
+            f"Stripe session ID: {order.stripe_session_id}",
+            f"Stripe payment intent ID: {order.stripe_payment_intent_id}",
+            "",
+            f"Customer name: {order.customer_name or 'Not provided'}",
+            f"Customer email: {order.customer_email or 'Not provided'}",
+            f"Customer phone: {order.customer_phone or 'Not provided'}",
+            "",
+            "Delivery address:",
+            delivery_address or "Not provided",
+            "",
+            "Items:",
+            *item_lines,
+            "",
+            f"Subtotal: £{order.subtotal:.2f}",
+            f"Shipping: {shipping}",
+            f"Total paid: £{order.total:.2f}",
+        ]
+
+        try:
+            sent_count = send_mail(
+                subject=(
+                    f"{on_hold_prefix}New Order #{order.pk} — "
+                    f"£{order.total:.2f}"
+                ),
+                message="\n".join(business_body),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[settings.CONTACT_EMAIL],
+            )
+        except (BadHeaderError, OSError, smtplib.SMTPException) as error:
+            logger.error(
+                "order_email_delivery_failed kind=business exception_type=%s",
+                type(error).__name__,
+            )
+        else:
+            if sent_count != 1:
+                logger.error(
+                    "order_email_delivery_failed kind=business "
+                    "reason=no_message_accepted"
+                )
+
+
 @csrf_exempt
 @require_POST
 def stripe_webhook(request):
@@ -861,6 +1000,11 @@ def stripe_webhook(request):
                     order.fulfillment_status = "on_hold"
 
                 order.save()
+                transaction.on_commit(
+                    lambda order_id=order.pk: send_order_emails(
+                        Order.objects.get(pk=order_id)
+                    )
+                )
 
             else:
                 if order.payment_status == "paid":

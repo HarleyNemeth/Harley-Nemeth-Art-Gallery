@@ -832,7 +832,11 @@ class StockReservationTests(TestCase):
             StripeWebhookEvent.objects.filter(event_id="evt_success").exists()
         )
 
-    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+        DEFAULT_FROM_EMAIL="gallery@example.test",
+        CONTACT_EMAIL="orders@example.test",
+    )
     @patch("store.views.stripe.Webhook.construct_event")
     def test_stripe_event_object_completes_payment_and_is_idempotent(
         self,
@@ -889,21 +893,23 @@ class StockReservationTests(TestCase):
             "sk_test",
         )
 
-        first = self.client.post(
-            reverse("stripe_webhook"),
-            data=b"{}",
-            content_type="application/json",
-            HTTP_STRIPE_SIGNATURE="test-signature",
-        )
-        second = self.client.post(
-            reverse("stripe_webhook"),
-            data=b"{}",
-            content_type="application/json",
-            HTTP_STRIPE_SIGNATURE="test-signature",
-        )
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            first = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
+            second = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
 
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(callbacks), 1)
         order.refresh_from_db()
         reservation.refresh_from_db()
         self.artwork.refresh_from_db()
@@ -924,8 +930,47 @@ class StockReservationTests(TestCase):
             StripeWebhookEvent.objects.filter(event_id="evt_sdk_success").count(),
             1,
         )
+        self.assertEqual(len(mail.outbox), 2)
+        customer_email, business_email = mail.outbox
+        self.assertEqual(
+            customer_email.subject,
+            f"Order Confirmation — Harley Nemeth Art (Order #{order.pk})",
+        )
+        self.assertEqual(customer_email.to, ["alex@example.test"])
+        self.assertIn(f"order #{order.pk}", customer_email.body)
+        self.assertIn("1 x Reserved painting", customer_email.body)
+        self.assertIn("£60.00 each", customer_email.body)
+        self.assertIn("line total £60.00", customer_email.body)
+        self.assertIn("Subtotal: £60.00", customer_email.body)
+        self.assertIn("Shipping: £4.99", customer_email.body)
+        self.assertIn("Total paid: £64.99", customer_email.body)
+        self.assertIn("1 Gallery Road", customer_email.body)
+        self.assertIn("Flat 2", customer_email.body)
+        self.assertIn("London", customer_email.body)
+        self.assertIn("SW1A 1AA", customer_email.body)
+        self.assertIn("GB", customer_email.body)
+        self.assertIn("orders@example.test", customer_email.body)
+        self.assertEqual(
+            business_email.subject,
+            f"New Order #{order.pk} — £64.99",
+        )
+        self.assertEqual(business_email.to, ["orders@example.test"])
+        self.assertIn("Payment status: paid", business_email.body)
+        self.assertIn("Fulfillment status: processing", business_email.body)
+        self.assertIn("Stripe session ID: cs_sdk_success", business_email.body)
+        self.assertIn(
+            "Stripe payment intent ID: pi_sdk_success",
+            business_email.body,
+        )
+        self.assertIn("Customer phone: +441234567890", business_email.body)
+        self.assertIn("1 Gallery Road", business_email.body)
+        self.assertIn("Total paid: £64.99", business_email.body)
 
-    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+        DEFAULT_FROM_EMAIL="gallery@example.test",
+        CONTACT_EMAIL="orders@example.test",
+    )
     @patch("store.views.stripe.Webhook.construct_event")
     def test_expiry_event_releases_reservation_and_is_repeatable(
         self,
@@ -954,21 +999,24 @@ class StockReservationTests(TestCase):
             },
         }
 
-        first = self.client.post(
-            reverse("stripe_webhook"),
-            data=b"{}",
-            content_type="application/json",
-            HTTP_STRIPE_SIGNATURE="test-signature",
-        )
-        second = self.client.post(
-            reverse("stripe_webhook"),
-            data=b"{}",
-            content_type="application/json",
-            HTTP_STRIPE_SIGNATURE="test-signature",
-        )
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            first = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
+            second = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
 
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
+        self.assertEqual(callbacks, [])
+        self.assertEqual(mail.outbox, [])
         order.refresh_from_db()
         reservation.refresh_from_db()
         self.assertEqual(order.payment_status, "expired")
@@ -1131,7 +1179,11 @@ class StockReservationTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(StripeWebhookEvent.objects.exists())
 
-    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+        DEFAULT_FROM_EMAIL="gallery@example.test",
+        CONTACT_EMAIL="orders@example.test",
+    )
     @patch("store.views.stripe.Webhook.construct_event")
     def test_late_paid_event_after_reservation_release_is_put_on_hold(
         self,
@@ -1168,18 +1220,33 @@ class StockReservationTests(TestCase):
                     "payment_status": "paid",
                     "amount_total": 6499,
                     "currency": "gbp",
+                    "customer_details": {
+                        "name": "Alex",
+                        "email": "alex@example.test",
+                        "phone": "+441234567890",
+                    },
+                    "shipping_details": {
+                        "address": {
+                            "line1": "1 Gallery Road",
+                            "city": "London",
+                            "postal_code": "SW1A 1AA",
+                            "country": "GB",
+                        }
+                    },
                 }
             },
         }
 
-        response = self.client.post(
-            reverse("stripe_webhook"),
-            data=b"{}",
-            content_type="application/json",
-            HTTP_STRIPE_SIGNATURE="test-signature",
-        )
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(callbacks), 1)
         order.refresh_from_db()
         reservation.refresh_from_db()
         self.artwork.refresh_from_db()
@@ -1187,6 +1254,72 @@ class StockReservationTests(TestCase):
         self.assertEqual(order.fulfillment_status, "on_hold")
         self.assertEqual(reservation.status, StockReservation.RELEASED)
         self.assertEqual(self.artwork.stock, 2)
+        self.assertEqual(len(mail.outbox), 2)
+        customer_email, business_email = mail.outbox
+        self.assertIn("manual stock review", customer_email.body)
+        self.assertIn("Your payment is confirmed", customer_email.body)
+        self.assertEqual(
+            business_email.subject,
+            f"[ACTION REQUIRED - ON HOLD] New Order #{order.pk} — £64.99",
+        )
+        self.assertIn("Fulfillment status: on_hold", business_email.body)
+
+    @override_settings(
+        STRIPE_WEBHOOK_SECRET="whsec_test_mock",
+        DEFAULT_FROM_EMAIL="gallery@example.test",
+        CONTACT_EMAIL="orders@example.test",
+    )
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_order_email_smtp_failure_does_not_fail_paid_webhook(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_test_email_failure",
+        )
+        construct_event.return_value = {
+            "id": "evt_email_failure",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_test_email_failure",
+                    "metadata": {"order_id": str(order.pk)},
+                    "payment_status": "paid",
+                    "amount_total": 6499,
+                    "currency": "gbp",
+                    "customer_details": {
+                        "name": "Private Customer",
+                        "email": "private@example.test",
+                    },
+                }
+            },
+        }
+
+        with (
+            patch(
+                "store.views.send_mail",
+                side_effect=smtplib.SMTPException("delivery failed"),
+            ),
+            self.assertLogs("store.views", level="ERROR") as captured,
+            self.captureOnCommitCallbacks(execute=True) as callbacks,
+        ):
+            response = self.client.post(
+                reverse("stripe_webhook"),
+                data=b"{}",
+                content_type="application/json",
+                HTTP_STRIPE_SIGNATURE="test-signature",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(len(captured.output), 2)
+        self.assertNotIn("Private Customer", "\n".join(captured.output))
+        self.assertNotIn("private@example.test", "\n".join(captured.output))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "paid")
 
     def test_cleanup_command_is_repeatable_and_cannot_release_paid_reservation(self):
         expired_order = Order.objects.create(
