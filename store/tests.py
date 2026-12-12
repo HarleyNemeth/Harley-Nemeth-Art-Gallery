@@ -834,6 +834,99 @@ class StockReservationTests(TestCase):
 
     @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
     @patch("store.views.stripe.Webhook.construct_event")
+    def test_stripe_event_object_completes_payment_and_is_idempotent(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_sdk_success",
+        )
+        OrderItem.objects.create(
+            order=order,
+            artwork=self.artwork,
+            artwork_title=self.artwork.title,
+            quantity=1,
+            unit_price=self.artwork.price,
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        construct_event.return_value = stripe.Event.construct_from(
+            {
+                "id": "evt_sdk_success",
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_sdk_success",
+                        "metadata": {"order_id": str(order.pk)},
+                        "payment_status": "paid",
+                        "amount_total": 6499,
+                        "currency": "gbp",
+                        "customer_details": {
+                            "name": "Alex",
+                            "email": "alex@example.test",
+                            "phone": "+441234567890",
+                        },
+                        "shipping_details": {
+                            "address": {
+                                "line1": "1 Gallery Road",
+                                "line2": "Flat 2",
+                                "city": "London",
+                                "postal_code": "SW1A 1AA",
+                                "country": "GB",
+                            }
+                        },
+                        "payment_intent": {"id": "pi_sdk_success"},
+                    }
+                },
+            },
+            "sk_test",
+        )
+
+        first = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+        second = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.artwork.refresh_from_db()
+        self.assertEqual(order.payment_status, "paid")
+        self.assertEqual(order.fulfillment_status, "processing")
+        self.assertEqual(order.customer_name, "Alex")
+        self.assertEqual(order.customer_email, "alex@example.test")
+        self.assertEqual(order.customer_phone, "+441234567890")
+        self.assertEqual(order.shipping_address, "1 Gallery Road")
+        self.assertEqual(order.shipping_address_2, "Flat 2")
+        self.assertEqual(order.shipping_city, "London")
+        self.assertEqual(order.shipping_postcode, "SW1A 1AA")
+        self.assertEqual(order.shipping_country, "GB")
+        self.assertEqual(order.stripe_payment_intent_id, "pi_sdk_success")
+        self.assertEqual(reservation.status, StockReservation.CONSUMED)
+        self.assertEqual(self.artwork.stock, 1)
+        self.assertEqual(
+            StripeWebhookEvent.objects.filter(event_id="evt_sdk_success").count(),
+            1,
+        )
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
     def test_expiry_event_releases_reservation_and_is_repeatable(
         self,
         construct_event,
@@ -885,6 +978,53 @@ class StockReservationTests(TestCase):
             StockReservation.objects.filter(status=StockReservation.RELEASED).count(),
             1,
         )
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
+    @patch("store.views.stripe.Webhook.construct_event")
+    def test_stripe_event_object_expiry_releases_active_reservation(
+        self,
+        construct_event,
+    ):
+        order = Order.objects.create(
+            subtotal="60.00",
+            shipping_cost="4.99",
+            total="64.99",
+            stripe_session_id="cs_sdk_expired",
+        )
+        reservation = StockReservation.objects.create(
+            order=order,
+            artwork=self.artwork,
+            quantity=1,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        construct_event.return_value = stripe.Event.construct_from(
+            {
+                "id": "evt_sdk_expired",
+                "type": "checkout.session.expired",
+                "data": {
+                    "object": {
+                        "id": "cs_sdk_expired",
+                        "metadata": {"order_id": str(order.pk)},
+                    }
+                },
+            },
+            "sk_test",
+        )
+
+        response = self.client.post(
+            reverse("stripe_webhook"),
+            data=b"{}",
+            content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="test-signature",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        reservation.refresh_from_db()
+        self.assertEqual(order.payment_status, "expired")
+        self.assertEqual(order.fulfillment_status, "cancelled")
+        self.assertEqual(reservation.status, StockReservation.RELEASED)
+        self.assertIsNotNone(reservation.released_at)
 
     @override_settings(STRIPE_WEBHOOK_SECRET="whsec_test_mock")
     @patch("store.views.stripe.Webhook.construct_event")

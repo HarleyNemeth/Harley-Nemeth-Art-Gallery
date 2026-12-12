@@ -728,6 +728,8 @@ def stripe_webhook(request):
             signature,
             webhook_secret,
         )
+        if hasattr(event, "to_dict"):
+            event = event.to_dict()
     except (ValueError, stripe.SignatureVerificationError):
         return HttpResponse("Invalid webhook.", status=400)
 
@@ -747,7 +749,10 @@ def stripe_webhook(request):
     }:
         return HttpResponse(status=200)
 
-    session = event["data"]["object"]
+    session = (event.get("data") or {}).get("object") or {}
+    if not session:
+        return HttpResponse("Invalid webhook event.", status=400)
+
     metadata = session.get("metadata") or {}
     order_id = metadata.get("order_id") or session.get("client_reference_id")
     if not order_id:
